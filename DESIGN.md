@@ -20,11 +20,12 @@ It demonstrates:
 4. **Non-Binary-Search JIT Unwinding (NibbleMap)**: A standardized, GC-load-barrier-free
    NibbleMap + direct-indexed metadata slot table (`CUW_JIT_NIBBLEMAP`) allowing O(1)
    code-address-to-unwind-info resolution from native memory with lock-free updates.
-5. **Ad-hoc Kfunc & Deferred Unwinding Wiring**: Out-of-tree integration via `/dev/compact_unwind`
-   ioctls, `BTF_KFUNCS` (`KF_SLEEPABLE` kfunc callable from sleepable BPF contexts such as
-   `bpf_task_work` deferred callbacks), and optional `ftrace` (`FTRACE_OPS_FL_IPMODIFY`)
-   interposition on `unwind_user()` so `kernel/unwind/deferred.c` (and `perf` deferred
-   callchains) automatically use `compact_unwind`.
+5. **Deferred Unwinding Wiring & Ad-hoc Kfunc**: Out-of-tree integration via enabled-by-default
+   `ftrace` (`FTRACE_OPS_FL_IPMODIFY`) interposition on `unwind_user()` so
+   `kernel/unwind/deferred.c` (and stock `perf` deferred callchains or `samply --deferred-unwind`)
+   automatically use `compact_unwind` for registered address spaces, alongside
+   `/dev/compact_unwind` ioctls and `BTF_KFUNCS` (`KF_SLEEPABLE` kfunc callable from sleepable
+   BPF contexts such as `bpf_task_work` deferred callbacks).
 6. **Unmodified Userland Compatibility**: A reentrancy-safe `ptrace` injector that uses
    raw syscalls only (`mmap`, `openat`, `read`, `close`, `mprotect`, `clone`) to map a
    `-nostdlib` agent into an already-running target process without touching `malloc` or
