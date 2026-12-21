@@ -203,7 +203,7 @@ void cuw_region_put(struct cuw_region *r)
 {
 	if (!refcount_dec_and_test(&r->refs))
 		return;
-	if (r->kind == CUW_INTERP)
+	if (r->kind == CUW_INTERP || r->kind == CUW_SWITCH)
 		kfree(r->interp);
 	kfree(r);
 }
@@ -238,7 +238,7 @@ static int cuw_insert(struct cuw_mm *state, struct cuw_region *r)
 	if (ret)
 		return ret;
 	refcount_inc(&r->refs);
-	if (r->kind == CUW_INTERP)
+	if (r->kind == CUW_INTERP || r->kind == CUW_SWITCH)
 		r->interp->id = r->id;
 	if (entry) {
 		xa_set_mark(&state->ids, r->id, CUW_ENTRY_MARK);
@@ -270,6 +270,10 @@ static int cuw_remove(struct cuw_mm *state, enum cuw_kind kind, u32 id,
 
 	guard(rwsem_write)(&state->lock);
 	r = xa_load(&state->ids, id);
+	/* Only userspace bytecode carries CUW_INTERP_F_SWITCH. */
+	if (r && kind == CUW_INTERP && r->kind == CUW_SWITCH &&
+	    (r->interp->flags & CUW_INTERP_F_SWITCH))
+		kind = CUW_SWITCH;
 	if (!r || r->kind != kind || (expected && r != expected))
 		return -ENOENT;
 	cuw_erase(state, r);
@@ -423,9 +427,19 @@ static int cuw_prepare_table(struct cuw_region *r, const struct cuw_reg_table_re
 	return 0;
 }
 
-static int cuw_prepare_switch(struct cuw_region *r)
+static void cuw_emit(struct cuw_interp_desc *prog, u8 op, u8 dst, u8 src, u8 aux, s32 imm)
 {
-	const struct cuw_stack_switch_desc *d = &r->sw;
+	prog->insns[prog->nr_insns++] = (struct cuw_bc_insn) {
+		.op = op, .dst = dst, .src = src, .aux = aux, .imm = imm,
+	};
+}
+
+static int cuw_prepare_switch(struct cuw_region *r, const struct cuw_stack_switch_desc *d)
+{
+	struct cuw_interp_desc *prog;
+	bool has_fp = d->flags & CUW_SWITCH_F_HAS_FP;
+	u8 base = 1 + d->base_src;
+	s32 off = d->base_off;
 
 	if (d->ip_start >= d->ip_end || d->ip_end > TASK_SIZE ||
 	    d->base_src > CUW_BASE_ABS_ADDR ||
@@ -436,8 +450,35 @@ static int cuw_prepare_switch(struct cuw_region *r)
 	if (!IS_ENABLED(CONFIG_X86_64) &&
 	    (d->base_src == CUW_BASE_TLS_FS || d->base_src == CUW_BASE_TLS_GS))
 		return -EOPNOTSUPP;
+
+	prog = kzalloc_obj(*prog, GFP_KERNEL_ACCOUNT);
+	if (!prog)
+		return -ENOMEM;
+	r->interp = prog;
 	r->start = d->ip_start;
 	r->end = d->ip_end;
+	prog->root_addr = d->abs_addr;
+
+	/*
+	 * CUW_BASE_SP through CUW_BASE_ABS_ADDR map to r1 through r5.
+	 * Fold each offset into the next load, leaving the final base in r0.
+	 */
+	if (d->flags & CUW_SWITCH_F_DEREF1) {
+		cuw_emit(prog, CUW_BC_LOAD_U64, 0, base, 0, off);
+		base = 0;
+		off = d->deref1_off;
+	}
+	if (d->flags & CUW_SWITCH_F_DEREF2) {
+		cuw_emit(prog, CUW_BC_LOAD_U64, 0, base, 0, off);
+		base = 0;
+		off = d->deref2_off;
+	}
+	cuw_emit(prog, CUW_BC_ADD_IMM, 0, base, 0, off);
+	cuw_emit(prog, CUW_BC_LOAD_U64, 5, 0, 0, d->ip_off);
+	cuw_emit(prog, CUW_BC_LOAD_U64, 6, 0, 0, d->sp_off);
+	if (has_fp)
+		cuw_emit(prog, CUW_BC_LOAD_U64, 7, 0, 0, d->fp_off);
+	cuw_emit(prog, CUW_BC_SWITCH, 5, 6, has_fp ? 7 : 2, 0);
 	return 0;
 }
 
@@ -476,47 +517,29 @@ static int cuw_prepare_jit(struct cuw_region *r)
 static int cuw_prepare_interp(struct cuw_region *r)
 {
 	const struct cuw_interp_desc *d = r->interp;
-	u32 i;
 
-	if (!d->nr_insns || d->nr_insns > CUW_INTERP_MAX_INSNS ||
-	    d->flags & ~(CUW_INTERP_F_RUN_AT_ENTRY | CUW_INTERP_F_STOP_NATIVE))
+	if (d->flags & ~(CUW_INTERP_F_RUN_AT_ENTRY | CUW_INTERP_F_STOP_NATIVE |
+			 CUW_INTERP_F_SWITCH))
 		return -EINVAL;
-	if (!(d->flags & CUW_INTERP_F_RUN_AT_ENTRY)) {
+	if (d->flags & CUW_INTERP_F_RUN_AT_ENTRY) {
+		if (d->flags & CUW_INTERP_F_SWITCH)
+			return -EINVAL;
+	} else {
+		if (d->flags & CUW_INTERP_F_SWITCH)
+			r->kind = CUW_SWITCH;
 		if (d->ip_start >= d->ip_end || d->ip_end > TASK_SIZE)
 			return -EINVAL;
 		r->start = d->ip_start;
 		r->end = d->ip_end;
 	}
 
-	for (i = 0; i < d->nr_insns; i++) {
-		const struct cuw_bc_insn *insn = &d->insns[i];
-
-		if (insn->op >= CUW_BC_MAX_OP || insn->dst >= CUW_INTERP_NR_REGS ||
-		    insn->src >= CUW_INTERP_NR_REGS)
-			return -EINVAL;
-		switch (insn->op) {
-		case CUW_BC_ADD_REG:
-		case CUW_BC_SUB_REG:
-			if (insn->aux >= CUW_INTERP_NR_REGS)
-				return -EINVAL;
-			break;
-		case CUW_BC_JZ:
-		case CUW_BC_JNZ:
-		case CUW_BC_JEQ_REG:
-		case CUW_BC_JNE_REG:
-		case CUW_BC_JGE_REG:
-		case CUW_BC_JMP:
-			if (insn->imm < 0 || (u32)insn->imm >= d->nr_insns)
-				return -EINVAL;
-			break;
-		}
-	}
-	return 0;
+	return cuw_interp_validate(d);
 }
 
 static int cuw_register(unsigned int cmd, void __user *arg)
 {
 	struct cuw_reg_table_req req;
+	struct cuw_stack_switch_desc sw;
 	struct cuw_region *r;
 	struct cuw_mm *state;
 	u32 __user *id;
@@ -536,10 +559,10 @@ static int cuw_register(unsigned int cmd, void __user *arg)
 		break;
 	case CUW_IOC_REG_SWITCH:
 		r->kind = CUW_SWITCH;
-		if (copy_from_user(&r->sw, arg, sizeof(r->sw)))
+		if (copy_from_user(&sw, arg, sizeof(sw)))
 			goto out;
 		id = &((struct cuw_stack_switch_desc __user *)arg)->id;
-		ret = cuw_prepare_switch(r);
+		ret = cuw_prepare_switch(r, &sw);
 		break;
 	case CUW_IOC_REG_INTERP:
 		r->kind = CUW_INTERP;

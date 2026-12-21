@@ -281,49 +281,6 @@ static bool cuw_apply(struct cuw_frame *f, const struct cuw_rule *rule)
 	return cuw_advance(f, ip, cfa, fp);
 }
 
-static bool cuw_switch(struct cuw_frame *f, const struct cuw_stack_switch_desc *d)
-{
-	u64 base, ip, sp, fp = f->fp;
-
-	switch (d->base_src) {
-	case CUW_BASE_SP:
-		base = f->sp;
-		break;
-	case CUW_BASE_FP:
-		base = f->fp;
-		break;
-#ifdef CONFIG_X86_64
-	case CUW_BASE_TLS_FS:
-		base = current->thread.fsbase;
-		break;
-	case CUW_BASE_TLS_GS:
-		base = current->thread.gsbase;
-		break;
-#endif
-	case CUW_BASE_ABS_ADDR:
-		base = d->abs_addr;
-		break;
-	default:
-		return false;
-	}
-	base += d->base_off;
-	if (d->flags & CUW_SWITCH_F_DEREF1) {
-		if (!cuw_user_word(base, &base))
-			return false;
-		base += d->deref1_off;
-	}
-	if (d->flags & CUW_SWITCH_F_DEREF2) {
-		if (!cuw_user_word(base, &base))
-			return false;
-		base += d->deref2_off;
-	}
-	if (!cuw_user_word(base + d->ip_off, &ip) ||
-	    !cuw_user_word(base + d->sp_off, &sp) ||
-	    ((d->flags & CUW_SWITCH_F_HAS_FP) && !cuw_user_word(base + d->fp_off, &fp)))
-		return false;
-	return cuw_advance(f, ip, sp, fp);
-}
-
 static inline u32 cuw_cache_slot(u64 ip, bool is_ret)
 {
 	u64 h = (ip ^ (u64)is_ret) * 0x9e3779b97f4a7c15ULL;
@@ -404,9 +361,29 @@ static void cuw_cache_store(struct cuw_rule_cache_entry *cache, u64 gen,
 	smp_store_release(&e->seq, seq + 2);
 }
 
+struct cuw_trace {
+	u64 *entries;
+	u32 max_entries;
+	u32 nr;
+	u32 used;
+};
+
+static bool cuw_append_interp(const struct cuw_interp_desc *d, const struct cuw_frame *f,
+			      struct cuw_trace *trace, struct cuw_switch_out *sw_out)
+{
+	int emitted;
+
+	emitted = cuw_interp_run(d, f->ip, f->sp, f->fp, trace->entries + trace->nr,
+				 trace->max_entries - trace->nr, sw_out);
+	trace->nr += emitted;
+	if (!sw_out || emitted)
+		trace->used |= CUW_USED_INTERP;
+	return emitted && (d->flags & CUW_INTERP_F_STOP_NATIVE);
+}
+
 static u32 cuw_step(struct cuw_mm *state, struct cuw_rule_cache_entry *cache,
 		    u64 table_gen, u64 jit_gen, struct cuw_frame *f, bool is_ret,
-		    u32 flags, u32 switches,
+		    u32 flags, u32 switches, struct cuw_trace *trace,
 		    struct cuw_region **cached_jit,
 		    struct cuw_region **cached_tbl)
 {
@@ -433,14 +410,21 @@ static u32 cuw_step(struct cuw_mm *state, struct cuw_rule_cache_entry *cache,
 	 */
 	r = cuw_lookup_frame(state, f->ip, true, cached_jit, cached_tbl, &need_put);
 	if (r && r->kind == CUW_SWITCH) {
-		ok = switches < CUW_MAX_STACK_SWITCHES && cuw_switch(f, &r->sw);
-		if (need_put)
+		struct cuw_switch_out sw;
+		bool stop;
+
+		if (switches >= CUW_MAX_STACK_SWITCHES) {
 			cuw_region_put(r);
-		if (ok)
-			return CUW_USED_STACK_SWITCH;
-		if (switches >= CUW_MAX_STACK_SWITCHES)
 			return 0;
-		r = NULL;
+		}
+		stop = cuw_append_interp(r->interp, f, trace, &sw);
+		cuw_region_put(r);
+		if (stop || trace->nr == trace->max_entries)
+			return 0;
+		if (sw.switched && cuw_advance(f, sw.ip, sw.sp, sw.fp))
+			return CUW_USED_STACK_SWITCH;
+		/* A failed switch must not cache a native rule over this trigger. */
+		cache = NULL;
 	} else if (r && need_put) {
 		cuw_region_put(r);
 		r = NULL;
@@ -477,21 +461,11 @@ fallback:
 	return 0;
 }
 
-static bool cuw_append_interp(const struct cuw_interp_desc *d, const struct cuw_frame *f,
-			      u64 *entries, u32 max_entries, u32 *nr, u32 *used)
-{
-	int emitted;
-
-	emitted = cuw_interp_run(d, f->ip, f->sp, f->fp, entries + *nr, max_entries - *nr);
-	*nr += emitted;
-	*used |= CUW_USED_INTERP;
-	return emitted && (d->flags & CUW_INTERP_F_STOP_NATIVE);
-}
-
 int cuw_unwind_current(u64 *entries, u32 max_entries, u32 flags, u32 *used_mask)
 {
 	struct pt_regs *regs = task_pt_regs(current);
-	u32 nr = 0, used = 0, switches = 0;
+	struct cuw_trace trace = { .entries = entries };
+	u32 switches = 0;
 	struct cuw_frame frame = {};
 	struct cuw_region *cached_jit = NULL, *cached_tbl = NULL;
 	struct cuw_rule_cache_entry *cache = NULL;
@@ -521,21 +495,20 @@ int cuw_unwind_current(u64 *entries, u32 max_entries, u32 flags, u32 *used_mask)
 	frame.ip = instruction_pointer(regs);
 	frame.sp = user_stack_pointer(regs);
 	frame.fp = frame_pointer(regs);
-	max_entries = min_t(u32, max_entries, CUW_MAX_TRACE_ENTRIES);
+	trace.max_entries = min_t(u32, max_entries, CUW_MAX_TRACE_ENTRIES);
 	state = cuw_current_mm();
 	if (state) {
 		/* Bound the scan even if another thread keeps registering programs. */
 		remaining = cuw_mm_nr_interps(state);
-		while (remaining && nr < max_entries) {
+		while (remaining && trace.nr < trace.max_entries) {
 			r = cuw_next_entry_interp(state, &index);
 			if (!r)
 				break;
-			stop |= cuw_append_interp(r->interp, &frame, entries, max_entries,
-						  &nr, &used);
+			stop |= cuw_append_interp(r->interp, &frame, &trace, NULL);
 			cuw_region_put(r);
 			remaining--;
 		}
-		if (stop || nr == max_entries)
+		if (stop || trace.nr == trace.max_entries)
 			goto out;
 		table_gen = cuw_mm_gen(state);
 		jit_gen = cuw_mm_jit_gen(state);
@@ -544,8 +517,8 @@ int cuw_unwind_current(u64 *entries, u32 max_entries, u32 flags, u32 *used_mask)
 	while (frame.ip && frame.ip < TASK_SIZE) {
 		u32 step;
 
-		entries[nr++] = frame.ip;
-		if (nr == max_entries)
+		entries[trace.nr++] = frame.ip;
+		if (trace.nr == trace.max_entries)
 			break;
 		r = remaining ? cuw_lookup(state, CUW_INTERP, frame.ip) : NULL;
 		if (r) {
@@ -558,21 +531,20 @@ int cuw_unwind_current(u64 *entries, u32 max_entries, u32 flags, u32 *used_mask)
 				/* At most one range can match each native entry. */
 				ran_ids[nr_ran++] = r->id;
 				remaining--;
-				stop = cuw_append_interp(r->interp, &frame, entries, max_entries,
-							 &nr, &used);
+				stop = cuw_append_interp(r->interp, &frame, &trace, NULL);
 			}
 			cuw_region_put(r);
-			if (stop || nr == max_entries)
+			if (stop || trace.nr == trace.max_entries)
 				break;
 		}
 		step = cuw_step(state, cache, table_gen, jit_gen, &frame, is_ret,
-				flags, switches, &cached_jit, &cached_tbl);
+				flags, switches, &trace, &cached_jit, &cached_tbl);
 		if (!step)
 			break;
 		is_ret = step != CUW_USED_STACK_SWITCH;
 		if (!is_ret)
 			switches++;
-		used |= step;
+		trace.used |= step;
 	}
 out:
 	if (cached_jit)
@@ -580,8 +552,8 @@ out:
 	if (cached_tbl)
 		cuw_region_put(cached_tbl);
 	if (used_mask)
-		*used_mask = used;
-	return nr;
+		*used_mask = trace.used;
+	return trace.nr;
 }
 
 int cuw_unwind_into_trace(struct unwind_stacktrace *trace, u32 max_entries)

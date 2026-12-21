@@ -63,7 +63,6 @@ struct cuw_region {
 			struct cuw_table_hdr hdr;
 			u64 user_addr;
 		};
-		struct cuw_stack_switch_desc sw;
 		struct cuw_jit_region_desc jit;
 		struct cuw_interp_desc *interp;
 	};
@@ -84,8 +83,14 @@ void cuw_region_put(struct cuw_region *region);
 void cuw_registry_exit(void);
 long cuw_ioctl(struct file *file, unsigned int cmd, unsigned long arg);
 
+struct cuw_switch_out {
+	u64 ip, sp, fp;
+	bool switched;
+};
+
+int cuw_interp_validate(const struct cuw_interp_desc *d);
 int cuw_interp_run(const struct cuw_interp_desc *d, u64 ip, u64 sp, u64 fp,
-		   u64 *entries, u32 max_entries);
+		   u64 *entries, u32 max_entries, struct cuw_switch_out *sw_out);
 int cuw_unwind_current(u64 *entries, u32 max_entries, u32 flags, u32 *used_mask);
 int cuw_unwind_into_trace(struct unwind_stacktrace *trace, u32 max_entries);
 int cuw_register_kfuncs(void);

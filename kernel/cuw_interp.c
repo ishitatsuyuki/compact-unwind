@@ -25,9 +25,42 @@ static bool cuw_interp_load(u64 addr, u32 width, u64 *value)
 	}
 }
 
+int cuw_interp_validate(const struct cuw_interp_desc *d)
+{
+	u32 i;
+
+	if (!d->nr_insns || d->nr_insns > CUW_INTERP_MAX_INSNS)
+		return -EINVAL;
+	for (i = 0; i < d->nr_insns; i++) {
+		const struct cuw_bc_insn *insn = &d->insns[i];
+
+		if (insn->op >= CUW_BC_MAX_OP || insn->dst >= CUW_INTERP_NR_REGS ||
+		    insn->src >= CUW_INTERP_NR_REGS)
+			return -EINVAL;
+		switch (insn->op) {
+		case CUW_BC_ADD_REG:
+		case CUW_BC_SUB_REG:
+		case CUW_BC_SWITCH:
+			if (insn->aux >= CUW_INTERP_NR_REGS)
+				return -EINVAL;
+			break;
+		case CUW_BC_JZ:
+		case CUW_BC_JNZ:
+		case CUW_BC_JEQ_REG:
+		case CUW_BC_JNE_REG:
+		case CUW_BC_JGE_REG:
+		case CUW_BC_JMP:
+			if (insn->imm < 0 || (u32)insn->imm >= d->nr_insns)
+				return -EINVAL;
+			break;
+		}
+	}
+	return 0;
+}
+
 /* The registry validates every instruction and pins the immutable program. */
 int cuw_interp_run(const struct cuw_interp_desc *d, u64 ip, u64 sp, u64 fp,
-		   u64 *entries, u32 max_entries)
+		   u64 *entries, u32 max_entries, struct cuw_switch_out *sw_out)
 {
 	u64 r[CUW_INTERP_NR_REGS] = {
 		[0] = ip, [1] = sp, [2] = fp,
@@ -40,8 +73,9 @@ int cuw_interp_run(const struct cuw_interp_desc *d, u64 ip, u64 sp, u64 fp,
 	u32 limit = min(max_entries, d->max_frames ?: 64U);
 	u32 emitted = 0, pc = 0, step;
 
-	for (step = 0; step < CUW_INTERP_MAX_STEPS && pc < d->nr_insns && emitted < limit;
-	     step++) {
+	if (sw_out)
+		sw_out->switched = false;
+	for (step = 0; step < CUW_INTERP_MAX_STEPS && pc < d->nr_insns; step++) {
 		const struct cuw_bc_insn *insn = &d->insns[pc++];
 		u64 src = r[insn->src];
 		u64 *dst = &r[insn->dst];
@@ -108,11 +142,24 @@ int cuw_interp_run(const struct cuw_interp_desc *d, u64 ip, u64 sp, u64 fp,
 			pc = imm;
 			break;
 		case CUW_BC_EMIT:
+			/* A switch may follow even when the emission budget is exhausted. */
+			if (emitted == limit)
+				break;
 			if (aux)
 				src = (src & GENMASK_ULL(CUW_FRAME_TAG_SHIFT - 1, 0)) |
 				      ((u64)aux << CUW_FRAME_TAG_SHIFT);
 			entries[emitted++] = src;
+			if (!sw_out && emitted == limit)
+				return emitted;
 			break;
+		case CUW_BC_SWITCH:
+			if (sw_out && *dst && *dst < TASK_SIZE && src && src < TASK_SIZE) {
+				sw_out->ip = *dst;
+				sw_out->sp = src;
+				sw_out->fp = r[aux];
+				sw_out->switched = true;
+			}
+			return emitted;
 		case CUW_BC_STOP:
 		default:
 			return emitted;

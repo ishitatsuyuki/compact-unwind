@@ -288,6 +288,7 @@ enum cuw_bc_op {
 	CUW_BC_JMP       = 18, /* pc = (u32)imm */
 	CUW_BC_EMIT      = 19, /* emit frame: (r[src] & ~tag_mask) | ((u64)aux << 56) */
 	CUW_BC_OR_IMM    = 20, /* r[dst] = r[src] | (u64)(u32)imm */
+	CUW_BC_SWITCH    = 21, /* switch stack: ip=r[dst], sp=r[src], fp=r[aux] */
 	CUW_BC_MAX_OP,
 };
 
@@ -301,6 +302,7 @@ struct cuw_bc_insn {
 
 #define CUW_INTERP_F_RUN_AT_ENTRY (1U << 0) /* run once at unwind start regardless of IP */
 #define CUW_INTERP_F_STOP_NATIVE  (1U << 1) /* stop native walk after interpreter frames */
+#define CUW_INTERP_F_SWITCH       (1U << 2) /* register as a programmable stack-switch bytecode */
 
 /* High-byte frame tag convention for emitted interpreter frames (aux in CUW_BC_EMIT) */
 #define CUW_FRAME_TAG_SHIFT       56U
