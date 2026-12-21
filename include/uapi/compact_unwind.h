@@ -132,8 +132,9 @@ struct cuw_cde {
 enum cuw_switch_kind {
 	CUW_SWITCH_SIGALTSTACK = 1,
 	CUW_SWITCH_WINE_UNIX   = 2,
-	CUW_SWITCH_GO_STACK    = 3, /* Reserved for future Go g0/goroutine stacks */
-	CUW_SWITCH_ARM64_DBT   = 4, /* Reserved for future ARM64 DBT trampolines */
+	CUW_SWITCH_GO_STACK    = 3, /* Go g0 <-> goroutine gobuf */
+	CUW_SWITCH_ARM64_DBT   = 4, /* Reserved for ARM64 DBT trampolines */
+	CUW_SWITCH_COROUTINE   = 5, /* User-space coroutines / ucontext_t / green threads */
 };
 
 enum cuw_switch_base_src {
@@ -242,6 +243,84 @@ struct cuw_jit_region_desc {
 };
 
 /* =========================================================================
+ * Programmable Interpreter Frame Walker (Bounded Register Bytecode VM)
+ *
+ * Allows arbitrary interpreter frame layouts (CPython _PyInterpreterFrame
+ * linked lists, Lua CallInfo lists, Ruby YARV contiguous CFP arrays, PHP
+ * Zend execute_data, etc.) to be walked safely in kernel faultable context
+ * without hardcoding per-interpreter C code in the kernel.
+ * ========================================================================= */
+
+#define CUW_INTERP_MAX_INSNS    64U
+#define CUW_INTERP_MAX_STEPS    1024U
+#define CUW_INTERP_NR_REGS      8U
+
+/*
+ * Register conventions on bytecode VM entry:
+ *   r0 = triggering native IP (or topmost IP if RUN_AT_ENTRY)
+ *   r1 = triggering native SP
+ *   r2 = triggering native FP
+ *   r3 = task fsbase (x86_64 TLS)
+ *   r4 = task gsbase (x86_64 GS)
+ *   r5 = desc->root_addr (runtime-supplied global/thread root pointer)
+ *   r6 = 0
+ *   r7 = 0
+ */
+enum cuw_bc_op {
+	CUW_BC_STOP      = 0,  /* halt interpreter walk */
+	CUW_BC_MOV_IMM   = 1,  /* r[dst] = (s64)imm */
+	CUW_BC_MOV       = 2,  /* r[dst] = r[src] */
+	CUW_BC_ADD_IMM   = 3,  /* r[dst] = r[src] + (s64)imm */
+	CUW_BC_ADD_REG   = 4,  /* r[dst] = r[src] + r[aux] */
+	CUW_BC_SUB_REG   = 5,  /* r[dst] = r[src] - r[aux] */
+	CUW_BC_AND_IMM   = 6,  /* r[dst] = r[src] & (u64)(u32)imm */
+	CUW_BC_SHR_IMM   = 7,  /* r[dst] = r[src] >> (imm & 63) */
+	CUW_BC_SHL_IMM   = 8,  /* r[dst] = r[src] << (imm & 63) */
+	CUW_BC_LOAD_U8   = 9,  /* r[dst] = *(u8  __user *)(r[src] + imm) */
+	CUW_BC_LOAD_U16  = 10, /* r[dst] = *(u16 __user *)(r[src] + imm) */
+	CUW_BC_LOAD_U32  = 11, /* r[dst] = *(u32 __user *)(r[src] + imm) */
+	CUW_BC_LOAD_U64  = 12, /* r[dst] = *(u64 __user *)(r[src] + imm) */
+	CUW_BC_JZ        = 13, /* if (r[src] == 0) pc = (u32)imm */
+	CUW_BC_JNZ       = 14, /* if (r[src] != 0) pc = (u32)imm */
+	CUW_BC_JEQ_REG   = 15, /* if (r[dst] == r[src]) pc = (u32)imm */
+	CUW_BC_JNE_REG   = 16, /* if (r[dst] != r[src]) pc = (u32)imm */
+	CUW_BC_JGE_REG   = 17, /* if (r[dst] >= r[src]) pc = (u32)imm (unsigned) */
+	CUW_BC_JMP       = 18, /* pc = (u32)imm */
+	CUW_BC_EMIT      = 19, /* emit frame: (r[src] & ~tag_mask) | ((u64)aux << 56) */
+	CUW_BC_OR_IMM    = 20, /* r[dst] = r[src] | (u64)(u32)imm */
+	CUW_BC_MAX_OP,
+};
+
+struct cuw_bc_insn {
+	__u8  op;
+	__u8  dst;
+	__u8  src;
+	__u8  aux;
+	__s32 imm;
+};
+
+#define CUW_INTERP_F_RUN_AT_ENTRY (1U << 0) /* run once at unwind start regardless of IP */
+#define CUW_INTERP_F_STOP_NATIVE  (1U << 1) /* stop native walk after interpreter frames */
+
+/* High-byte frame tag convention for emitted interpreter frames (aux in CUW_BC_EMIT) */
+#define CUW_FRAME_TAG_SHIFT       56U
+#define CUW_FRAME_TAG_PYTHON      0x81U
+#define CUW_FRAME_TAG_LUA         0x82U
+#define CUW_FRAME_TAG_RUBY        0x83U
+#define CUW_FRAME_TAG_CUSTOM      0x8FU
+
+struct cuw_interp_desc {
+	__u64 ip_start;         /* [ip_start, ip_end) native trigger range (0 if RUN_AT_ENTRY) */
+	__u64 ip_end;
+	__u64 root_addr;        /* initial value loaded into r5 */
+	__u32 flags;            /* CUW_INTERP_F_* */
+	__u32 nr_insns;         /* <= CUW_INTERP_MAX_INSNS */
+	__u32 max_frames;       /* max interpreter frames to emit per unwind (0 = default 64) */
+	__u32 id;               /* out: assigned descriptor id */
+	struct cuw_bc_insn insns[CUW_INTERP_MAX_INSNS];
+};
+
+/* =========================================================================
  * IOCTL Interface (/dev/compact_unwind)
  * ========================================================================= */
 
@@ -274,6 +353,7 @@ struct cuw_unwind_self_req {
 #define CUW_USED_JIT_NIBBLEMAP  (1U << 1)
 #define CUW_USED_STACK_SWITCH   (1U << 2)
 #define CUW_USED_FP_FALLBACK    (1U << 3)
+#define CUW_USED_INTERP         (1U << 4)
 
 #define CUW_IOC_MAGIC           'U'
 #define CUW_IOC_REG_TABLE       _IOWR(CUW_IOC_MAGIC, 1, struct cuw_reg_table_req)
@@ -284,5 +364,7 @@ struct cuw_unwind_self_req {
 #define CUW_IOC_UNREG_JIT       _IOW(CUW_IOC_MAGIC,  6, struct cuw_unreg_req)
 #define CUW_IOC_UNWIND_SELF     _IOWR(CUW_IOC_MAGIC, 7, struct cuw_unwind_self_req)
 #define CUW_IOC_CLEAR_ALL       _IO(CUW_IOC_MAGIC,   8)
+#define CUW_IOC_REG_INTERP      _IOWR(CUW_IOC_MAGIC, 9, struct cuw_interp_desc)
+#define CUW_IOC_UNREG_INTERP    _IOW(CUW_IOC_MAGIC, 10, struct cuw_unreg_req)
 
 #endif /* _UAPI_COMPACT_UNWIND_H */

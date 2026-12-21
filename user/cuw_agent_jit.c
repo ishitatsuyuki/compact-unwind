@@ -151,6 +151,21 @@ int cuw_ryujit(struct cuw_region *r, uint64_t start, uint32_t size,
 	return n > 0 ? cuw_publish(r, start, size, rows, n) : -1;
 }
 
+/* Nibbles encode even offsets 0..28 within each 32-byte bucket. For a
+ * byte-aligned trace or builtin, describe only the representable body. */
+static int publish_body(struct cuw_region *r, uint64_t start, uint32_t size,
+			struct cuw_row row)
+{
+	unsigned int off = row.pc;
+
+	while (((start + off) & 1) || ((start + off) & 31) == 30)
+		off++;
+	if (off >= size)
+		return -1;
+	row.pc = 0;
+	return cuw_publish(r, start + off, size - off, &row, 1);
+}
+
 /* Conservative prefix recognizer for perf-map and JIT_CODE_LOAD events.
  * Keep following SP when RBP is used as an ordinary saved register.
  */
@@ -164,6 +179,26 @@ int cuw_prologue(struct cuw_region *r, uint64_t start, uint32_t size,
 		available = size;
 	if (available > 96)
 		available = 96;
+	/* LuaJIT 2.1 x64 root traces inherit the VM's native frame (see
+	 * lj_vm_pcall CFI, 80 bytes) plus 16 bytes for r12/r13 saved by
+	 * BC_JLOOP. A spill allocation may precede the trace number
+	 * store to DISPATCH->vmstate. RBP is scratch within the trace. */
+	if (!hotspot) {
+		unsigned int spill = 0, off = 0;
+
+		if (available >= 4 && equal(code, "\x48\x83\xc4", 3) && code[3] >= 128) {
+			spill = 256 - code[3];
+			off = 4;
+		}
+		if (available >= off + 11 && equal(code + off, "\x41\xc7\x86\x38\xf1\xff\xff", 7)) {
+			uint32_t trace = little(code + off + 7, 4);
+			struct cuw_row vm = { .pc = off, .cfa = 96 + spill, .ra = -8,
+					      .fp = -16, .has_fp = 1 };
+
+			if (trace && trace <= UINT16_MAX)
+				return publish_body(r, start, size, vm);
+		}
+	}
 	/*
 	 * HotSpot nmethods in perf-map start at the unverified entry (inline
 	 * cache check) or stack-bang prefix before the actual prologue
@@ -256,8 +291,16 @@ int cuw_prologue(struct cuw_region *r, uint64_t start, uint32_t size,
 			i += 7;
 		} else if (left >= 3 && (equal(p, "\x48\x8b\xec", 3) ||
 					 equal(p, "\x48\x89\xe5", 3))) {
-			i += 3;
-			continue;
+			/* TurboFan and standard native frames can adjust RSP
+			 * dynamically after establishing the frame pointer. */
+			if (!row.has_fp)
+				return -1;
+			row.reg = CUW_CFA_REG_FP;
+			row.pc = i + 3;
+			if ((start & 1) || (start & 31) == 30)
+				return publish_body(r, start, size, row);
+			rows[count++] = row;
+			break;
 		} else {
 			break;
 		}

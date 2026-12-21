@@ -341,6 +341,7 @@ static bool cuw_cache_lookup(struct cuw_rule_cache_entry *cache, u64 table_gen,
 	s32 cfa, ra, fp;
 	u16 fl;
 
+	/* Pair with the writer's release of the completed cache entry. */
 	s1 = smp_load_acquire(&e->seq);
 	if (s1 & 1)
 		return false;
@@ -350,6 +351,7 @@ static bool cuw_cache_lookup(struct cuw_rule_cache_entry *cache, u64 table_gen,
 	cfa = READ_ONCE(e->cfa);
 	ra = READ_ONCE(e->ra);
 	fp = READ_ONCE(e->fp);
+	/* Finish reading the payload before checking for a concurrent write. */
 	smp_rmb();
 	s2 = READ_ONCE(e->seq);
 	want_gen = (fl & CUW_RC_KIND_JIT) ? jit_gen : table_gen;
@@ -398,6 +400,7 @@ static void cuw_cache_store(struct cuw_rule_cache_entry *cache, u64 gen,
 	WRITE_ONCE(e->cfa, (s32)rule->cfa);
 	WRITE_ONCE(e->ra, (s32)rule->ra);
 	WRITE_ONCE(e->fp, (s32)rule->fp);
+	/* Publish the payload before making the sequence even again. */
 	smp_store_release(&e->seq, seq + 2);
 }
 
@@ -474,6 +477,17 @@ fallback:
 	return 0;
 }
 
+static bool cuw_append_interp(const struct cuw_interp_desc *d, const struct cuw_frame *f,
+			      u64 *entries, u32 max_entries, u32 *nr, u32 *used)
+{
+	int emitted;
+
+	emitted = cuw_interp_run(d, f->ip, f->sp, f->fp, entries + *nr, max_entries - *nr);
+	*nr += emitted;
+	*used |= CUW_USED_INTERP;
+	return emitted && (d->flags & CUW_INTERP_F_STOP_NATIVE);
+}
+
 int cuw_unwind_current(u64 *entries, u32 max_entries, u32 flags, u32 *used_mask)
 {
 	struct pt_regs *regs = task_pt_regs(current);
@@ -481,9 +495,13 @@ int cuw_unwind_current(u64 *entries, u32 max_entries, u32 flags, u32 *used_mask)
 	struct cuw_frame frame = {};
 	struct cuw_region *cached_jit = NULL, *cached_tbl = NULL;
 	struct cuw_rule_cache_entry *cache = NULL;
+	struct cuw_region *r;
 	struct cuw_mm *state;
 	u64 table_gen = 0, jit_gen = 0;
-	bool after_switch = false;
+	u32 ran_ids[CUW_MAX_TRACE_ENTRIES];
+	u32 nr_ran = 0, remaining = 0;
+	unsigned long index = 0;
+	bool stop = false, is_ret = false;
 
 	might_fault();
 	if (used_mask)
@@ -503,29 +521,60 @@ int cuw_unwind_current(u64 *entries, u32 max_entries, u32 flags, u32 *used_mask)
 	frame.ip = instruction_pointer(regs);
 	frame.sp = user_stack_pointer(regs);
 	frame.fp = frame_pointer(regs);
+	max_entries = min_t(u32, max_entries, CUW_MAX_TRACE_ENTRIES);
 	state = cuw_current_mm();
 	if (state) {
+		/* Bound the scan even if another thread keeps registering programs. */
+		remaining = cuw_mm_nr_interps(state);
+		while (remaining && nr < max_entries) {
+			r = cuw_next_entry_interp(state, &index);
+			if (!r)
+				break;
+			stop |= cuw_append_interp(r->interp, &frame, entries, max_entries,
+						  &nr, &used);
+			cuw_region_put(r);
+			remaining--;
+		}
+		if (stop || nr == max_entries)
+			goto out;
 		table_gen = cuw_mm_gen(state);
 		jit_gen = cuw_mm_jit_gen(state);
 		cache = cuw_mm_cache(state);
 	}
-	max_entries = min_t(u32, max_entries, CUW_MAX_TRACE_ENTRIES);
 	while (frame.ip && frame.ip < TASK_SIZE) {
-		bool is_ret = nr > 0 && !after_switch;
 		u32 step;
 
 		entries[nr++] = frame.ip;
 		if (nr == max_entries)
 			break;
+		r = remaining ? cuw_lookup(state, CUW_INTERP, frame.ip) : NULL;
+		if (r) {
+			u32 i;
+
+			for (i = 0; i < nr_ran; i++)
+				if (ran_ids[i] == r->id)
+					break;
+			if (i == nr_ran) {
+				/* At most one range can match each native entry. */
+				ran_ids[nr_ran++] = r->id;
+				remaining--;
+				stop = cuw_append_interp(r->interp, &frame, entries, max_entries,
+							 &nr, &used);
+			}
+			cuw_region_put(r);
+			if (stop || nr == max_entries)
+				break;
+		}
 		step = cuw_step(state, cache, table_gen, jit_gen, &frame, is_ret,
 				flags, switches, &cached_jit, &cached_tbl);
 		if (!step)
 			break;
-		after_switch = (step == CUW_USED_STACK_SWITCH);
-		if (after_switch)
+		is_ret = step != CUW_USED_STACK_SWITCH;
+		if (!is_ret)
 			switches++;
 		used |= step;
 	}
+out:
 	if (cached_jit)
 		cuw_region_put(cached_jit);
 	if (cached_tbl)

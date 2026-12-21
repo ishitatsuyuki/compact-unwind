@@ -22,6 +22,10 @@ int main(void)
 	uint32_t *index;
 	const uint8_t info[] = { 1, 5, 2, 0, 5, 0x32, 1, 0x50 };
 	const uint8_t code[] = { 0x55, 0x48, 0x83, 0xec, 32 };
+	const uint8_t v8[] = { 0x55, 0x48, 0x89, 0xe5, 0x56, 0x57, 0x50,
+			       0x48, 0x83, 0xec, 16 };
+	const uint8_t lua[] = { 0x48, 0x83, 0xc4, 0xf0, 0x41, 0xc7, 0x86,
+				0x38, 0xf1, 0xff, 0xff, 1, 0, 0, 0 };
 	const uint8_t perf[] = "1000 4 foo\n";
 	uint8_t dump[104] = { 'D', 'T', 'i', 'J', [4] = 1, [8] = 40, [12] = 62,
 		[44] = 64, [73] = 0x10, [80] = 4, [96] = 'f', 'o', 'o', 0, 0x55 };
@@ -47,6 +51,18 @@ int main(void)
 	CHECK(cuw_forget(&r, 0x1022) < 0);
 	CHECK(!cuw_prologue(&r, 0x1080, 64, code, sizeof(code), 0));
 	CHECK(equal((void *)(r.desc.meta_arena_addr + index[4] + sizeof(*m)), fre, 11));
+	/* Pushes after mov rbp,rsp must not change CFA = RBP + 16. */
+	CHECK(!cuw_prologue(&r, 0x10c0, 64, v8, sizeof(v8), 0));
+	m = (void *)(r.desc.meta_arena_addr + index[6]);
+	CHECK(m->nr_fres == 3 && equal(m + 1, "\0\0\1\1\10\2\xfe\4\11\2\xfe", 11));
+	/* At offset 29, the first encodable PC after the spill is +5. */
+	CHECK(cuw_prologue(&r, 0x111d, 64, lua, sizeof(lua) - 1, 0) < 0);
+	CHECK(!cuw_prologue(&r, 0x111d, 64, lua, sizeof(lua), 0));
+	m = (void *)(r.desc.meta_arena_addr + index[9]);
+	CHECK(m->code_size == 59 && m->nr_fres == 1 && equal(m + 1, "\0\10\16\xfe", 4));
+	CHECK(!cuw_prologue(&r, 0x1160, 64, lua + 4, sizeof(lua) - 4, 0));
+	m = (void *)(r.desc.meta_arena_addr + index[11]);
+	CHECK(m->code_size == 64 && m->nr_fres == 1 && equal(m + 1, "\0\10\14\xfe", 4));
 	CHECK(!cuw_region_close(&r));
 	jit_symbols(perf, sizeof(perf) - 1, found, &n);
 	jit_symbols(dump, sizeof(dump) - 1, found, &n);

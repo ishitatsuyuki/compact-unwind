@@ -550,26 +550,52 @@ static void unload(struct module *m)
 struct scan {
 	struct mapping *maps;
 	unsigned int n;
-	int hotspot, coreclr;
+	int hotspot;
 };
+
+static int v8_trampoline(const struct symbol *s)
+{
+	static const char api[] = "Builtin:CallApiCallback";
+	static const char ignition[] = "Builtin:InterpreterEntryTrampoline";
+
+	return (s->length >= sizeof(api) - 1 && equal(s->name, api, sizeof(api) - 1)) ||
+	       (s->length >= sizeof(ignition) - 1 &&
+		equal(s->name, ignition, sizeof(ignition) - 1));
+}
 
 static void method(void *arg, const struct symbol *s)
 {
 	struct scan *scan = arg;
-	uint8_t code[96];
-	size_t n = s->size < sizeof(code) ? s->size : sizeof(code);
+	uint8_t code[160];
+	int trampoline = v8_trampoline(s);
+	size_t off = 0, n = trampoline ? sizeof(code) : 96;
 	unsigned int i;
 
 	if (!s->size || s->size > 65024)
 		return;
+	if (n > s->size)
+		n = s->size;
 	for (i = 0; i < scan->n; i++) {
 		struct mapping *map = scan->maps + i;
 		struct module *m;
 
-		if (!map->executable || (*map->path == '/' &&
-		    !contains(map->path, "memfd:") && !contains(map->path, "doublemapper")) ||
-		    !fits(map->end - map->start, s->addr - map->start, s->size))
+		/* Node can remap V8 builtins from the executable into the code range. */
+		if (!map->executable || !fits(map->end - map->start, s->addr - map->start, s->size))
 			continue;
+		if (*map->path == '/' && !contains(map->path, "memfd:") &&
+		    !contains(map->path, "doublemapper") &&
+		    !(trampoline && (contains(map->path, "/node") || contains(map->path, "/libnode") ||
+				      contains(map->path, "/libv8") || contains(map->path, "/d8"))))
+			continue;
+		if (!self_read(code, s->addr, n) || (s->code && !equal(code, s->code, n)))
+			return;
+		if (trampoline) {
+			/* Only scan past the argument shuffle in known V8 builtins. */
+			while (off + 4 <= n && !equal(code + off, "\x55\x48\x89\xe5", 4))
+				off++;
+			if (off + 4 > n)
+				return;
+		}
 		m = lookup(map, 1);
 		if (!m)
 			return;
@@ -581,8 +607,8 @@ static void method(void *arg, const struct symbol *s)
 			m->inode = map->inode;
 			m->seen = 1;
 		}
-		if (self_read(code, s->addr, n) && (!s->code || equal(code, s->code, n)))
-			cuw_prologue(&m->jit, s->addr, s->size, code, n, scan->hotspot);
+		cuw_prologue(&m->jit, s->addr + off, s->size - off, code + off, n - off,
+			     scan->hotspot);
 		return;
 	}
 }
@@ -634,7 +660,6 @@ int cuw_refresh(void)
 			goto free;
 		scan.n++;
 		scan.hotspot |= contains(m->path, "/libjvm.so");
-		scan.coreclr |= contains(m->path, "/libcoreclr.so");
 	}
 	for (i = 0; i < MAX_MODULES; i++)
 		modules[i].seen = 0;
@@ -661,8 +686,9 @@ int cuw_refresh(void)
 				break;
 			}
 	}
-	if (scan.hotspot || scan.coreclr)
-		refresh_jit(&scan);
+	/* Probe both files directly. Node/libnode, LuaJIT, CoreCLR and other
+	 * perf producers need no loader-name heuristic (including static builds). */
+	refresh_jit(&scan);
 	rc = 0;
 	for (i = 0; i < MAX_MODULES; i++) {
 		if (modules[i].base && !modules[i].seen)

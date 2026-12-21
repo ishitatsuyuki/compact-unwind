@@ -1,0 +1,5 @@
+/cuw_napi.node
+/libcuwpy.so
+/test_coroutine_switch
+/test_interp_array
+/test_lua_interp

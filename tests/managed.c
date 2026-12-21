@@ -1,4 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-only
+#define _GNU_SOURCE
+#include <dlfcn.h>
+#include <string.h>
 #include "test_common.h"
 
 int managed_capture(void)
@@ -24,4 +27,34 @@ int Java_TestHotSpot_capture(void *env, void *klass, int do_capture)
 	if (!do_capture)
 		return 0;
 	return managed_capture();
+}
+
+/* LuaJIT compiles the FFI call in the loop. Only sample the final iteration. */
+int luajit_capture(int remaining, uintptr_t start, uintptr_t end)
+{
+	struct cuw_unwind_self_req q = { .max_entries = CUW_MAX_TRACE_ENTRIES, .flags = 1 };
+	int rc;
+
+	if (remaining || !start)
+		return 0;
+	rc = prepare();
+	if (rc)
+		return rc;
+	if (cuw_capture(&q) || check_trace(&q, CUW_USED_JIT_NIBBLEMAP, NULL, 0))
+		return 1;
+	for (unsigned i = 0; i + 1 < q.nr_entries; i++)
+		if (start < q.entries[i] && q.entries[i] <= end) {
+			Dl_info caller;
+			void *ip = (void *)(uintptr_t)q.entries[i + 1];
+
+			if (!dladdr(ip, &caller) || !caller.dli_sname ||
+			    strcmp(caller.dli_sname, "lua_pcall")) {
+				fprintf(stderr, "expected lua_pcall, got %p\n", ip);
+				return 1;
+			}
+			printf("PASS LuaJIT trace %#lx -> lua_pcall\n", (uintptr_t)q.entries[i]);
+			return 0;
+		}
+	fprintf(stderr, "no unwind through LuaJIT trace [%#lx, %#lx)\n", start, end);
+	return 1;
 }

@@ -44,6 +44,7 @@ enum cuw_kind {
 	CUW_TABLE,
 	CUW_SWITCH,
 	CUW_JIT,
+	CUW_INTERP,
 	CUW_NR_KINDS,
 };
 
@@ -64,6 +65,7 @@ struct cuw_region {
 		};
 		struct cuw_stack_switch_desc sw;
 		struct cuw_jit_region_desc jit;
+		struct cuw_interp_desc *interp;
 	};
 };
 
@@ -71,6 +73,8 @@ struct cuw_mm *cuw_current_mm(void);
 u64 cuw_mm_gen(struct cuw_mm *state);
 u64 cuw_mm_jit_gen(struct cuw_mm *state);
 struct cuw_rule_cache_entry *cuw_mm_cache(struct cuw_mm *state);
+u32 cuw_mm_nr_interps(struct cuw_mm *state);
+struct cuw_region *cuw_next_entry_interp(struct cuw_mm *state, unsigned long *index);
 struct cuw_region *cuw_lookup(struct cuw_mm *state, enum cuw_kind kind, u64 ip);
 struct cuw_region *cuw_lookup_frame(struct cuw_mm *state, u64 ip, bool allow_switch,
 				    struct cuw_region **cached_jit,
@@ -80,6 +84,8 @@ void cuw_region_put(struct cuw_region *region);
 void cuw_registry_exit(void);
 long cuw_ioctl(struct file *file, unsigned int cmd, unsigned long arg);
 
+int cuw_interp_run(const struct cuw_interp_desc *d, u64 ip, u64 sp, u64 fp,
+		   u64 *entries, u32 max_entries);
 int cuw_unwind_current(u64 *entries, u32 max_entries, u32 flags, u32 *used_mask);
 int cuw_unwind_into_trace(struct unwind_stacktrace *trace, u32 max_entries);
 int cuw_register_kfuncs(void);

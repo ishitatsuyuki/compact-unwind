@@ -27,6 +27,9 @@ struct cuw_mm {
 static DEFINE_XARRAY(cuw_mms);
 static DEFINE_MUTEX(cuw_release_lock);
 
+/* Entry programs need no IP range. XA_MARK_0 is reserved for free IDs. */
+#define CUW_ENTRY_MARK XA_MARK_1
+
 /*
  * Only the current address space is accessible. Its mm_users reference
  * prevents ->release, and the caller pins the module against teardown.
@@ -83,6 +86,24 @@ u64 cuw_mm_jit_gen(struct cuw_mm *state)
 struct cuw_rule_cache_entry *cuw_mm_cache(struct cuw_mm *state)
 {
 	return state->cache;
+}
+
+u32 cuw_mm_nr_interps(struct cuw_mm *state)
+{
+	return READ_ONCE(state->kind_count[CUW_INTERP]);
+}
+
+struct cuw_region *cuw_next_entry_interp(struct cuw_mm *state, unsigned long *index)
+{
+	struct cuw_region *r;
+
+	guard(rwsem_read)(&state->lock);
+	r = xa_find(&state->ids, index, U32_MAX, CUW_ENTRY_MARK);
+	if (r) {
+		refcount_inc(&r->refs);
+		(*index)++;
+	}
+	return r;
 }
 
 static struct cuw_region *cuw_find_locked(struct cuw_mm *state, enum cuw_kind kind, u64 ip)
@@ -180,18 +201,27 @@ struct cuw_region *cuw_lookup_frame(struct cuw_mm *state, u64 ip, bool allow_swi
 
 void cuw_region_put(struct cuw_region *r)
 {
-	if (refcount_dec_and_test(&r->refs))
-		kfree(r);
+	if (!refcount_dec_and_test(&r->refs))
+		return;
+	if (r->kind == CUW_INTERP)
+		kfree(r->interp);
+	kfree(r);
+}
+
+static bool cuw_is_entry_interp(const struct cuw_region *r)
+{
+	return r->kind == CUW_INTERP && (r->interp->flags & CUW_INTERP_F_RUN_AT_ENTRY);
 }
 
 static int cuw_insert(struct cuw_mm *state, struct cuw_region *r)
 {
 	struct rb_root *root = &state->ranges[r->kind];
 	struct rb_node **link = &root->rb_node, *parent = NULL;
+	bool entry = cuw_is_entry_interp(r);
 	int ret;
 
 	guard(rwsem_write)(&state->lock);
-	while (*link) {
+	while (!entry && *link) {
 		struct cuw_region *other = rb_entry(*link, struct cuw_region, node);
 
 		parent = *link;
@@ -208,8 +238,14 @@ static int cuw_insert(struct cuw_mm *state, struct cuw_region *r)
 	if (ret)
 		return ret;
 	refcount_inc(&r->refs);
-	rb_link_node(&r->node, parent, link);
-	rb_insert_color(&r->node, root);
+	if (r->kind == CUW_INTERP)
+		r->interp->id = r->id;
+	if (entry) {
+		xa_set_mark(&state->ids, r->id, CUW_ENTRY_MARK);
+	} else {
+		rb_link_node(&r->node, parent, link);
+		rb_insert_color(&r->node, root);
+	}
 	WRITE_ONCE(state->kind_count[r->kind], state->kind_count[r->kind] + 1);
 	WRITE_ONCE(state->count, state->count + 1);
 	WRITE_ONCE(state->gen, state->gen + 1);
@@ -219,7 +255,8 @@ static int cuw_insert(struct cuw_mm *state, struct cuw_region *r)
 static void cuw_erase(struct cuw_mm *state, struct cuw_region *r)
 {
 	xa_erase(&state->ids, r->id);
-	rb_erase(&r->node, &state->ranges[r->kind]);
+	if (!cuw_is_entry_interp(r))
+		rb_erase(&r->node, &state->ranges[r->kind]);
 	WRITE_ONCE(state->kind_count[r->kind], state->kind_count[r->kind] - 1);
 	WRITE_ONCE(state->count, state->count - 1);
 	WRITE_ONCE(state->gen, state->gen + 1);
@@ -392,7 +429,7 @@ static int cuw_prepare_switch(struct cuw_region *r)
 
 	if (d->ip_start >= d->ip_end || d->ip_end > TASK_SIZE ||
 	    d->base_src > CUW_BASE_ABS_ADDR ||
-	    d->kind < CUW_SWITCH_SIGALTSTACK || d->kind > CUW_SWITCH_ARM64_DBT ||
+	    d->kind < CUW_SWITCH_SIGALTSTACK || d->kind > CUW_SWITCH_COROUTINE ||
 	    d->flags & ~(CUW_SWITCH_F_DEREF1 | CUW_SWITCH_F_DEREF2 |
 			 CUW_SWITCH_F_HAS_FP | CUW_SWITCH_F_SIGNAL))
 		return -EINVAL;
@@ -436,6 +473,47 @@ static int cuw_prepare_jit(struct cuw_region *r)
 	return 0;
 }
 
+static int cuw_prepare_interp(struct cuw_region *r)
+{
+	const struct cuw_interp_desc *d = r->interp;
+	u32 i;
+
+	if (!d->nr_insns || d->nr_insns > CUW_INTERP_MAX_INSNS ||
+	    d->flags & ~(CUW_INTERP_F_RUN_AT_ENTRY | CUW_INTERP_F_STOP_NATIVE))
+		return -EINVAL;
+	if (!(d->flags & CUW_INTERP_F_RUN_AT_ENTRY)) {
+		if (d->ip_start >= d->ip_end || d->ip_end > TASK_SIZE)
+			return -EINVAL;
+		r->start = d->ip_start;
+		r->end = d->ip_end;
+	}
+
+	for (i = 0; i < d->nr_insns; i++) {
+		const struct cuw_bc_insn *insn = &d->insns[i];
+
+		if (insn->op >= CUW_BC_MAX_OP || insn->dst >= CUW_INTERP_NR_REGS ||
+		    insn->src >= CUW_INTERP_NR_REGS)
+			return -EINVAL;
+		switch (insn->op) {
+		case CUW_BC_ADD_REG:
+		case CUW_BC_SUB_REG:
+			if (insn->aux >= CUW_INTERP_NR_REGS)
+				return -EINVAL;
+			break;
+		case CUW_BC_JZ:
+		case CUW_BC_JNZ:
+		case CUW_BC_JEQ_REG:
+		case CUW_BC_JNE_REG:
+		case CUW_BC_JGE_REG:
+		case CUW_BC_JMP:
+			if (insn->imm < 0 || (u32)insn->imm >= d->nr_insns)
+				return -EINVAL;
+			break;
+		}
+	}
+	return 0;
+}
+
 static int cuw_register(unsigned int cmd, void __user *arg)
 {
 	struct cuw_reg_table_req req;
@@ -462,6 +540,18 @@ static int cuw_register(unsigned int cmd, void __user *arg)
 			goto out;
 		id = &((struct cuw_stack_switch_desc __user *)arg)->id;
 		ret = cuw_prepare_switch(r);
+		break;
+	case CUW_IOC_REG_INTERP:
+		r->kind = CUW_INTERP;
+		r->interp = kzalloc_obj(*r->interp, GFP_KERNEL_ACCOUNT);
+		if (!r->interp) {
+			ret = -ENOMEM;
+			goto out;
+		}
+		if (copy_from_user(r->interp, arg, sizeof(*r->interp)))
+			goto out;
+		id = &((struct cuw_interp_desc __user *)arg)->id;
+		ret = cuw_prepare_interp(r);
 		break;
 	default:
 		r->kind = CUW_JIT;
@@ -518,14 +608,17 @@ long cuw_ioctl(struct file *file, unsigned int cmd, unsigned long arg)
 	case CUW_IOC_REG_TABLE:
 	case CUW_IOC_REG_SWITCH:
 	case CUW_IOC_REG_JIT:
+	case CUW_IOC_REG_INTERP:
 		return cuw_register(cmd, ptr);
 	case CUW_IOC_UNREG_TABLE:
 	case CUW_IOC_UNREG_SWITCH:
 	case CUW_IOC_UNREG_JIT:
+	case CUW_IOC_UNREG_INTERP:
 		if (copy_from_user(&req, ptr, sizeof(req)))
 			return -EFAULT;
 		kind = cmd == CUW_IOC_UNREG_TABLE ? CUW_TABLE :
-		       cmd == CUW_IOC_UNREG_SWITCH ? CUW_SWITCH : CUW_JIT;
+		       cmd == CUW_IOC_UNREG_SWITCH ? CUW_SWITCH :
+		       cmd == CUW_IOC_UNREG_JIT ? CUW_JIT : CUW_INTERP;
 		state = cuw_current_mm();
 		return state ? cuw_remove(state, kind, req.id, NULL) : -ENOENT;
 	case CUW_IOC_UNWIND_SELF:

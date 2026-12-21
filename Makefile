@@ -1,6 +1,10 @@
 # SPDX-License-Identifier: GPL-2.0-only
 CC ?= cc
 PYTHON ?= python3
+GO ?= go
+LUAJIT ?= luajit
+NODE ?= /home/deck/.local/bin/node
+NODE_INCLUDE ?= $(dir $(realpath $(NODE)))../include/node
 KDIR ?= /lib/modules/$(shell uname -r)/build
 CPPFLAGS += -Iinclude/uapi -Iuser
 CFLAGS ?= -O2 -g
@@ -12,10 +16,14 @@ HEADERS := $(wildcard user/*.h) include/uapi/compact_unwind.h
 LIB := user/cuw_agent.so
 LINK := -Luser -l:cuw_agent.so -Wl,-rpath,'$$ORIGIN/../user'
 TOOLS := user/cuw_convert user/cuw_prof user/cuw_inject user/cuw_bpf_prof
-DEVICE_TESTS := tests/test_native_dwarf tests/test_sigaltstack tests/test_wine_switch
+DEVICE_TESTS := tests/test_native_dwarf tests/test_sigaltstack tests/test_wine_switch \
+	tests/test_coroutine_switch tests/test_interp_array
 TESTS := $(DEVICE_TESTS) tests/test_jit tests/test_inject_target
+RUNTIME_TESTS := tests/libcuwpy.so tests/test_lua_interp tests/cuw_napi.node \
+	tests/libcuwtest.so tests/.build/go_stack_test
 
 .PHONY: all user agent bpf tests check test check-device managed hotspot ryujit kernel modules clean
+.PHONY: runtime-tests check-runtimes python-interp lua-interp v8 luajit go-stack
 all: user tests
 ifneq ($(wildcard $(KDIR)/Makefile),)
 all: kernel
@@ -67,7 +75,49 @@ $(DEVICE_TESTS) tests/test_jit: %: %.c $(HEADERS) tests/test_common.h $(LIB)
 	$(CC) $(CPPFLAGS) $(CFLAGS) $(COMMON) $(TESTFLAGS) $< $(LDFLAGS) $(LINK) -o $@
 
 tests/libcuwtest.so: tests/managed.c tests/test_common.h $(HEADERS) $(LIB)
-	$(CC) $(CPPFLAGS) $(CFLAGS) $(COMMON) $(TESTFLAGS) -shared -fPIC $< $(LDFLAGS) $(LINK) -o $@
+	$(CC) $(CPPFLAGS) $(CFLAGS) $(COMMON) $(TESTFLAGS) -shared -fPIC $< $(LDFLAGS) $(LINK) -ldl -o $@
+
+# Optional runtime dependencies. Run the full suite with
+# deck-dev-exec make check-runtimes on a host with /dev/compact_unwind.
+runtime-tests: $(RUNTIME_TESTS) tests/test_coroutine_switch tests/test_interp_array tests/test_jit
+
+tests/test_interp_array: tests/test_interp.h
+
+tests/libcuwpy.so: tests/cuw_py_helper.c tests/test_interp.h tests/test_common.h $(HEADERS)
+	$(CC) $(CPPFLAGS) $(CFLAGS) $(COMMON) -shared -fPIC $< $(LDFLAGS) -o $@
+
+tests/test_lua_interp: tests/test_lua_interp.c tests/test_interp.h tests/test_common.h $(HEADERS)
+	$(CC) $(CPPFLAGS) $(CFLAGS) $(COMMON) $< $(LDFLAGS) $$(pkg-config --cflags --libs lua5.4) -o $@
+
+tests/cuw_napi.node: tests/cuw_napi.c tests/test_common.h $(HEADERS) $(LIB)
+	$(CC) $(CPPFLAGS) $(CFLAGS) $(COMMON) $(TESTFLAGS) -I"$(NODE_INCLUDE)" \
+		-shared -fPIC $< $(LDFLAGS) $(LINK) -o $@
+
+tests/.build/go_stack_test: tests/go_stack_test/main.go tests/test_common.h $(HEADERS) $(LIB)
+	mkdir -p $(@D)
+	CGO_ENABLED=1 $(GO) build -buildmode=exe -o $@ $<
+
+python-interp: tests/libcuwpy.so
+	$(PYTHON) tests/test_python_interp.py
+
+lua-interp: tests/test_lua_interp
+	$<
+
+v8: tests/cuw_napi.node
+	mkdir -p tests/.build
+	$(NODE) --perf-basic-prof --no-maglev --no-concurrent-recompilation \
+		--no-logfile-per-isolate --logfile=tests/.build/v8.log tests/test_v8_jit.mjs
+
+luajit: tests/libcuwtest.so
+	$(LUAJIT) tests/test_luajit.lua
+
+go-stack: tests/.build/go_stack_test
+	$<
+
+check-runtimes: runtime-tests python-interp lua-interp v8 luajit go-stack
+	tests/test_jit
+	tests/test_interp_array
+	tests/test_coroutine_switch
 
 check test: user tests
 	$(PYTHON) tests/test_convert.py user/cuw_convert $(LIB) $(DEVICE_TESTS)
@@ -90,5 +140,5 @@ ryujit: tests/libcuwtest.so
 		DOTNET_TieredCompilation=0 dotnet tests/ryujit_test/bin/Release/net10.0/ryujit_test.dll
 
 clean:
-	$(RM) $(LIB) $(TOOLS) $(TESTS) tests/fixture.exe tests/libcuwtest.so tests/TestHotSpot.class
+	$(RM) $(LIB) $(TOOLS) $(TESTS) tests/fixture.exe $(RUNTIME_TESTS) tests/.build/v8.log tests/TestHotSpot.class
 	$(RM) -r tests/ryujit_test/bin tests/ryujit_test/obj
