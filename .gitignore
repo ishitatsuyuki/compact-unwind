@@ -1,0 +1,38 @@
+# Kernel build artifacts
+*.o
+*.ko
+*.ko.zst
+*.mod
+*.mod.c
+*.mod.o
+.*.cmd
+.Module.symvers.cmd
+.modules.order.cmd
+Module.symvers
+modules.order
+.tmp_versions/
+
+# BPF generated files
+bpf/vmlinux.h
+bpf/*.bpf.o
+
+# Userland binaries & shared libs
+user/cuw_agent.so
+user/cuw_convert
+user/cuw_prof
+user/cuw_inject
+user/cuw_bpf_prof
+
+# Test build artifacts
+tests/.build/
+tests/test_native_dwarf
+tests/test_sigaltstack
+tests/test_wine_switch
+tests/test_jit
+tests/test_inject_target
+tests/libcuwtest.so
+tests/fixture.exe
+tests/wine_real_test.exe
+tests/TestHotSpot.class
+tests/ryujit_test/bin/
+tests/ryujit_test/obj/

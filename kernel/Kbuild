@@ -1,0 +1,4 @@
+# SPDX-License-Identifier: GPL-2.0
+obj-m += compact_unwind.o
+compact_unwind-y := cuw_main.o cuw_registry.o cuw_unwind.o cuw_kfunc.o
+ccflags-y += -I$(src)/../include
