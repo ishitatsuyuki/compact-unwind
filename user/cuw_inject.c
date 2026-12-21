@@ -31,6 +31,23 @@
 #define ALIGN_DOWN(x, a) ((x) & ~((a) - 1))
 #define ALIGN_UP(x, a)   (((x) + ((a) - 1)) & ~((a) - 1))
 
+#ifndef PTRACE_SET_SYSCALL_USER_DISPATCH_CONFIG
+#define PTRACE_SET_SYSCALL_USER_DISPATCH_CONFIG 0x4210
+#endif
+#ifndef PTRACE_GET_SYSCALL_USER_DISPATCH_CONFIG
+#define PTRACE_GET_SYSCALL_USER_DISPATCH_CONFIG 0x4211
+#endif
+#ifndef PR_SYS_DISPATCH_OFF
+#define PR_SYS_DISPATCH_OFF 0
+#endif
+
+struct cuw_sud_config {
+	uint64_t mode;
+	uint64_t selector;
+	uint64_t offset;
+	uint64_t len;
+};
+
 static int wait_stop(pid_t pid)
 {
 	int status;
@@ -97,10 +114,58 @@ static int read_remote(pid_t pid, uint64_t addr, void *buf, size_t len)
 	return 0;
 }
 
-/* Execute a single raw syscall in the stopped target using a 4-byte stub
- * ("syscall; int3; nop") temporarily placed at stub_ip.
+/* Scan /proc/<pid>/maps for an existing 'syscall' (0f 05) instruction in an
+ * r-xp mapping so we can execute remote syscalls via PTRACE_SINGLESTEP without
+ * patching live code pages shared with other threads.
  */
-static int remote_syscall(pid_t pid, uint64_t stub_ip,
+static uint64_t find_syscall_insn(pid_t pid)
+{
+	char maps_path[64], line[512];
+	FILE *f;
+	uint8_t buf[PAGE_SIZE];
+
+	snprintf(maps_path, sizeof(maps_path), "/proc/%d/maps", pid);
+	f = fopen(maps_path, "r");
+	if (!f)
+		return 0;
+
+	while (fgets(line, sizeof(line), f)) {
+		unsigned long long start, end;
+		char perms[8];
+		uint64_t addr;
+
+		if (sscanf(line, "%llx-%llx %7s", &start, &end, perms) != 3)
+			continue;
+		if (perms[0] != 'r' || perms[2] != 'x')
+			continue;
+		for (addr = start; addr < end; addr += sizeof(buf) - 1) {
+			size_t chunk = (size_t)(end - addr);
+			size_t i;
+
+			if (chunk > sizeof(buf))
+				chunk = sizeof(buf);
+			if (chunk < 2)
+				break;
+			if (read_remote(pid, addr, buf, chunk) < 0)
+				break;
+			for (i = 0; i + 1 < chunk; i++) {
+				if (buf[i] == 0x0f && buf[i + 1] == 0x05) {
+					fclose(f);
+					return addr + i;
+				}
+			}
+		}
+	}
+	fclose(f);
+	return 0;
+}
+
+/* Execute a single raw syscall in the stopped target.
+ * When single_step is non-zero, stub_ip points to an existing 'syscall'
+ * instruction and PTRACE_SINGLESTEP is used (no code patching).
+ * Otherwise, stub_ip holds a temporary 'syscall; int3' stub.
+ */
+static int remote_syscall(pid_t pid, uint64_t stub_ip, int single_step,
 			  const struct user_regs_struct *base_regs,
 			  long nr, uint64_t a1, uint64_t a2, uint64_t a3,
 			  uint64_t a4, uint64_t a5, uint64_t a6,
@@ -109,6 +174,7 @@ static int remote_syscall(pid_t pid, uint64_t stub_ip,
 	struct user_regs_struct regs = *base_regs;
 	int sig;
 
+	regs.orig_rax = (uint64_t)-1;
 	regs.rip = stub_ip;
 	regs.rax = (uint64_t)nr;
 	regs.rdi = a1;
@@ -120,7 +186,7 @@ static int remote_syscall(pid_t pid, uint64_t stub_ip,
 
 	if (ptrace(PTRACE_SETREGS, pid, NULL, &regs) < 0)
 		return -1;
-	if (ptrace(PTRACE_CONT, pid, NULL, NULL) < 0)
+	if (ptrace(single_step ? PTRACE_SINGLESTEP : PTRACE_CONT, pid, NULL, NULL) < 0)
 		return -1;
 	sig = wait_stop(pid);
 	if (sig != SIGTRAP) {
@@ -295,14 +361,15 @@ int main(int argc, char **argv)
 	uint8_t *agent_file = NULL;
 	size_t agent_file_len = 0, agent_span;
 	struct user_regs_struct orig_regs, regs;
+	struct cuw_sud_config sud_saved = { 0 };
 	uint8_t orig_code[8];
 	static const uint8_t syscall_stub[8] = { 0x0f, 0x05, 0xcc, 0x90, 0x90, 0x90, 0x90, 0x90 };
 	int64_t remote_addr = 0, child_tid = 0;
 	struct loaded_elf elf = { 0 };
 	size_t stack_size = 64 * 1024;
 	size_t total_map;
-	uint64_t tramp_addr, stop_flag_addr, stack_top;
-	int attached = 0, restored = 0, rc = 1;
+	uint64_t syscall_ip = 0, tramp_addr, stop_flag_addr, stack_top;
+	int attached = 0, patched_code = 0, sud_disabled = 0, restored = 0, rc = 1;
 
 	if (argc < 2 || argc > 3) {
 		fprintf(stderr, "usage: %s <pid> [path/to/cuw_agent.so]\n", argv[0]);
@@ -347,19 +414,40 @@ int main(int argc, char **argv)
 		perror("ptrace(PTRACE_GETREGS)");
 		goto out;
 	}
-	if (read_remote(pid, orig_regs.rip, orig_code, sizeof(orig_code)) < 0) {
-		perror("read_remote(orig_code)");
-		goto out;
+
+	/* Temporarily disable Syscall User Dispatch (e.g. Wine/Proton) so remote
+	 * syscalls and the spawned helper thread do not trigger SIGSYS.
+	 */
+	if (ptrace(PTRACE_GET_SYSCALL_USER_DISPATCH_CONFIG, pid,
+		   sizeof(sud_saved), &sud_saved) == 0 &&
+	    sud_saved.mode != PR_SYS_DISPATCH_OFF) {
+		struct cuw_sud_config sud_off = { .mode = PR_SYS_DISPATCH_OFF };
+
+		if (ptrace(PTRACE_SET_SYSCALL_USER_DISPATCH_CONFIG, pid,
+			   sizeof(sud_off), &sud_off) < 0) {
+			perror("ptrace(PTRACE_SET_SYSCALL_USER_DISPATCH_CONFIG off)");
+			goto out;
+		}
+		sud_disabled = 1;
 	}
 
-	/* Place 2-byte 'syscall; int3' stub at orig_regs.rip */
-	if (write_remote(pid, orig_regs.rip, syscall_stub, sizeof(syscall_stub)) < 0) {
-		perror("write_remote(syscall_stub)");
-		goto out;
+	syscall_ip = find_syscall_insn(pid);
+	if (!syscall_ip) {
+		if (read_remote(pid, orig_regs.rip, orig_code, sizeof(orig_code)) < 0) {
+			perror("read_remote(orig_code)");
+			goto out;
+		}
+		/* Fallback: place 'syscall; int3' stub at orig_regs.rip */
+		if (write_remote(pid, orig_regs.rip, syscall_stub, sizeof(syscall_stub)) < 0) {
+			perror("write_remote(syscall_stub)");
+			goto out;
+		}
+		patched_code = 1;
 	}
 
 	/* 1. Raw mmap(NULL, total_map, RWX, PRIVATE|ANON, -1, 0) */
-	if (remote_syscall(pid, orig_regs.rip, &orig_regs, __NR_mmap,
+	if (remote_syscall(pid, syscall_ip ? syscall_ip : orig_regs.rip,
+			   syscall_ip != 0, &orig_regs, __NR_mmap,
 			   0, total_map, PROT_READ | PROT_WRITE | PROT_EXEC,
 			   MAP_PRIVATE | MAP_ANONYMOUS, (uint64_t)-1, 0,
 			   &remote_addr) < 0 || remote_addr < 0) {
@@ -463,7 +551,8 @@ int main(int argc, char **argv)
 	       (long long)child_tid, (unsigned long long)stop_flag_addr);
 
 restore:
-	if (write_remote(pid, orig_regs.rip, orig_code, sizeof(orig_code)) == 0 &&
+	if ((!patched_code ||
+	     write_remote(pid, orig_regs.rip, orig_code, sizeof(orig_code)) == 0) &&
 	    ptrace(PTRACE_SETREGS, pid, NULL, &orig_regs) == 0)
 		restored = 1;
 	else
@@ -471,8 +560,14 @@ restore:
 
 out:
 	if (attached) {
+		if (!restored && patched_code)
+			write_remote(pid, orig_regs.rip, orig_code, sizeof(orig_code));
 		if (!restored)
 			ptrace(PTRACE_SETREGS, pid, NULL, &orig_regs);
+		if (sud_disabled &&
+		    ptrace(PTRACE_SET_SYSCALL_USER_DISPATCH_CONFIG, pid,
+			   sizeof(sud_saved), &sud_saved) < 0)
+			perror("ptrace(PTRACE_SET_SYSCALL_USER_DISPATCH_CONFIG restore)");
 		ptrace(PTRACE_DETACH, pid, NULL, NULL);
 	}
 	free(elf.image);
