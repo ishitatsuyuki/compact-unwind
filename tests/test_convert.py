@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: GPL-2.0-only
-"""Independent CUW2 reader and deterministic ELF64 / PE32+ fixtures."""
+"""Independent CUW3 reader and deterministic ELF64 / PE32+ fixtures."""
 import pathlib
 import struct
 import subprocess
@@ -9,7 +9,7 @@ import tempfile
 pack = struct.pack
 unpack = struct.unpack_from
 STOP, NONE = 0xfffe, 0xffff
-PAGE = 1 << 16
+PAGE = 1 << 12
 
 
 def pe():
@@ -41,7 +41,7 @@ def pe():
     return b
 
 
-def elf(start=4096, length=64, program=None):
+def elf(start=4096, length=64, program=None, extra=()):
     b = bytearray(1024)
     struct.pack_into("<16sHHIQQQIHHHHHH", b, 0, b"\x7fELF\x02\x01\x01", 3,
                      62, 1, 0, 64, 128, 0, 64, 56, 1, 64, 3, 1)
@@ -57,44 +57,86 @@ def elf(start=4096, length=64, program=None):
         program = bytes.fromhex(
             "41 0e 10 86 02 0a 02 03 0d 06 03 20 00 0b 41 0f 02 77 18 "
             "41 07 10 41 d0 41 08 06 2e 00 00")
-    fde = pack("<IiII", len(frame)+4, start-(512+len(frame)+8), length, 4) + b"\0" + program
-    frame += pack("<I", len(fde)) + fde + bytes(4)
+    for pc, size, code in [(start, length, program), *extra]:
+        fde = pack("<IiII", len(frame)+4, pc-(512+len(frame)+8), size, 4) + b"\0" + code
+        frame += pack("<I", len(fde)) + fde
+    frame += bytes(4)
     struct.pack_into("<IIQQQQ", b, 256, 11, 1, 2, 512, 512, len(frame))
     b[512:512+len(frame)] = frame
+    struct.pack_into("<QQ", b, 64+32, len(b), len(b))
     return b
+
+
+def page_chunks(stream, length):
+    digits = [v for byte in stream for v in (byte & 15, byte >> 4)]
+    pos = cur = 0
+
+    def take(n):
+        nonlocal pos
+        assert pos + n <= len(digits)
+        value = 0
+        for digit in digits[pos:pos+n]:
+            value = value * 16 + digit
+        pos += n
+        return value
+
+    while cur < length:
+        tag = take(1)
+        if tag < 8:
+            size, idx = tag*16 + take(1) + 1, take(1)
+        elif tag < 12:
+            size, idx = (tag-8)*256 + take(2) + 1, take(2)
+            assert size > 128 or idx >= 16
+        elif tag == 12:
+            size, idx = take(2) + 1, NONE
+        elif tag == 13:
+            size, idx = take(3) + 1, take(1)
+            assert size > 1024
+        else:
+            assert tag == 14
+            size, idx = take(3) + 1, take(4)
+            assert idx >= 16 and (idx >= 256 or size > 1024)
+            assert idx != NONE or size > 256
+        assert cur + size <= length
+        yield cur, idx
+        cur += size
+    if pos % 2:
+        assert take(1) == 15
+    assert pos == len(digits)
 
 
 def decode(blob):
     magic, version, arch, limit, total, n, a, count, c, size, data, pages, directory = unpack(
         "<IHH10I", blob)
-    assert (magic, version, arch) == (0x32575543, 2, 1)
+    assert (magic, version, arch) == (0x33575543, 3, 1)
     assert pages == (limit + PAGE - 1) // PAGE and pages and n and count <= STOP
     assert directory == 48 and a == directory + 4*(pages+1)
-    assert c == a + 4*n and data == c + 8*count
+    assert c == ((a + n + 3) & ~3) and data == c + 8*count
     assert total == len(blob) == data + size
-    indices = unpack(f"<{pages+1}I", blob, directory)
-    assert indices[0] == 0 and indices[-1] == n
+    offsets = unpack(f"<{pages+1}I", blob, directory)
+    assert offsets[0] == 0 and offsets[-1] == n
     chunks = []
-    for page, (lo, hi) in enumerate(zip(indices, indices[1:])):
-        assert lo <= hi <= n
-        for i in range(lo, hi):
-            low, idx = unpack("<HH", blob, a + i*4)
-            chunks.append((page*PAGE + low, idx))
-    assert chunks[0][0] == 0
+    refs = [0]*count
+    for page, (lo, hi) in enumerate(zip(offsets, offsets[1:])):
+        assert lo < hi <= n
+        base = page*PAGE
+        for low, idx in page_chunks(blob[a+lo:a+hi], min(PAGE, limit-base)):
+            chunks.append((base+low, idx))
+            if idx < STOP:
+                refs[idx] += 1
+    assert all(refs) and refs == sorted(refs, reverse=True)
     rules = {}
     for i, (pc, idx) in enumerate(chunks):
-        end = chunks[i+1][0] if i+1 < n else limit
+        end = chunks[i+1][0] if i+1 < len(chunks) else limit
         assert pc < end
-        crosses = pc // PAGE != (end-1) // PAGE
+        assert pc // PAGE == (end-1) // PAGE
         if idx in (STOP, NONE):
-            assert not crosses
             rules[pc] = idx
             continue
         assert idx < count
         offset, nr, kind, flags = unpack("<IHBB", blob, c + idx*8)
         pos = data + offset
         assert nr and kind <= 2
-        assert not crosses or (nr > 1 and end - pc < PAGE)
         prev = -1
         for j in range(nr):
             off, = unpack("<" + "BHI"[kind], blob, pos)
@@ -104,7 +146,7 @@ def decode(blob):
             rule = blob[pos]
             pos += 1
             width = rule >> 5
-            assert width < 3 and (rule & 3) < 2
+            assert width < 3 and (rule & 3) < 2 and not rule & 16
             num = 1 + bool(rule & 4) + bool(rule & 8)
             fields = unpack("<" + "bhi"[width]*num, blob, pos)
             pos += num << width
@@ -134,10 +176,10 @@ def main():
         assert len({idx for _, idx in chunks if idx != NONE}) == 4
         # Extend the final chained PE body across two boundaries.
         image = pe()
-        struct.pack_into("<I", image, 152 + 56, 3*PAGE)
-        struct.pack_into("<I", image, 1024 + 2*12 + 4, 3*PAGE)
+        struct.pack_into("<I", image, 152 + 56, 4*PAGE)
+        struct.pack_into("<I", image, 1024 + 2*12 + 4, 4*PAGE)
         chunks, r = convert(image)
-        assert r[PAGE] == r[2*PAGE] == r[0x1081]
+        assert r[2*PAGE] == r[3*PAGE] == r[0x1081]
         chunks, r = convert(elf())
         assert r[4096] == (0, 8, -8, None, 1)
         assert r[4097] == (0, 16, -8, -16, 1)
@@ -145,17 +187,18 @@ def main():
         assert r[4132] == r[4097] and r[4133][1] == 24
         assert r[4134] == STOP and r[4135] == r[4133] and r[4136][3] is None
 
-        # The second prologue FRE lies on the next page. The body spans >128 KiB.
+        # The second prologue FRE lies on the next page. The body spans >8 KiB.
         chunks, r = convert(elf(PAGE-2, 2*PAGE+16, bytes.fromhex("43 0e 10 42 0e 18")))
-        assert [pc for pc, _ in chunks] == [0, PAGE-2, PAGE+3, 2*PAGE, 3*PAGE]
-        assert r[PAGE-2][1] == 8 and r[PAGE+1][1] == 16 and r[PAGE+3][1] == 24
+        assert [pc for pc, _ in chunks] == [0, PAGE-2, PAGE, PAGE+3, 2*PAGE, 3*PAGE]
+        assert r[PAGE] == r[PAGE-2] and r[PAGE-2][1] == 8
+        assert r[PAGE+1][1] == 16 and r[PAGE+3][1] == 24
         assert chunks[-1][1] == chunks[-2][1] == chunks[-3][1]
         assert r[2*PAGE] == r[3*PAGE] == r[PAGE+3]
 
-        # A trailing epilogue can leave the final page with no starts.
+        # The epilogue continues on the final page with a rebased first row.
         chunks, r = convert(elf(PAGE-64, 68, bytes.fromhex("7e 0e 10 43 0e 18")))
-        assert [pc for pc, _ in chunks] == [0, PAGE-64, PAGE-2]
-        assert r[PAGE+1][1] == 24
+        assert [pc for pc, _ in chunks] == [0, PAGE-64, PAGE-2, PAGE]
+        assert r[PAGE] == r[PAGE-2] and r[PAGE+1][1] == 24
 
         # An oversized prologue must split at a row, preserving both CFAs.
         advance = b"\x04" + pack("<I", PAGE)
@@ -169,13 +212,37 @@ def main():
         # Unsupported RA rules still allow fallback.
         chunks, r = convert(elf(program=bytes.fromhex("41 08 10 41 d0")))
         assert r[4097] == NONE and r[4098] == r[4096]
+        # Golden bytes for T0, warm, short NONE, long hot, full and pad.
+        for start, length, code, expected in [
+                (0, 128, b"", "f7 f0"),
+                (0, 1024, b"", "fb 0f f0"),
+                (256, 1, b"", "fc 0f 00"),
+                (0, PAGE, b"", "fd ff f0"),
+                (0, PAGE, bytes.fromhex("07 10"), "fe ff ff ef")]:
+            convert(elf(start, length, code))
+            blob = dst.read_bytes()
+            n, offset = unpack("<II", blob, 16)
+            assert blob[offset:offset+n] == bytes.fromhex(expected)
+
+        # A late, frequent CDE moves to slot zero. Exercise the index
+        # thresholds independently of the length thresholds.
+        def cfa(i):
+            return bytes([0x0e, 0x80 | (i & 127), 1 + (i >> 7)])
+
+        extra = [(i, 1, cfa(i)) for i in range(1, 257)]
+        extra.extend([(257, 1, cfa(256)), (258, 1, cfa(256))])
+        chunks, r = convert(elf(0, 1, cfa(0), extra))
+        assert [idx for _, idx in chunks] == [*range(1, 257), 0, 0, 0]
+        assert [r[i][1] for i in range(257)] == list(range(128, 385))
+        assert r[256] == r[257] == r[258]
+
         for f in (exe, *sys.argv[2:]):
             convert(pathlib.Path(f).read_bytes())
         for data in [elf()[:530], pe()[:1024], b"", b"MZ", b"\x7fELF"]:
             src.write_bytes(data)
             rc = subprocess.run([exe, src, dst], stderr=subprocess.DEVNULL).returncode
             assert rc == 1, rc
-    print("PASS CUW2 structure, DWARF, PE, malformed inputs")
+    print("PASS CUW3 structure, DWARF, PE, malformed inputs")
 
 
 if __name__ == "__main__":

@@ -124,7 +124,7 @@ static int row(struct frame *f, const struct state *s, uint32_t pc)
 }
 
 /* DW_OP_breg6/7 or DW_OP_bregx, optionally followed by plus_uconst.
- * Dereferences and PC-dependent expressions cannot be encoded by CUW2.
+ * Dereferences and PC-dependent expressions cannot be encoded by CUW3.
  */
 static void expression(struct state *s, struct cursor x)
 {

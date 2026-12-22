@@ -26,7 +26,7 @@ struct cuw_rule {
 #endif
 };
 
-/* User-space stream (file-backed CUW2 table or native user JIT metadata). */
+/* User-space stream (file-backed CUW3 table or native user JIT metadata). */
 struct cuw_stream {
 	const u8 __user *user;
 	u64 left;
@@ -96,12 +96,65 @@ static bool cuw_fres(struct cuw_stream *s, u16 nr, u8 type, u8 flags,
 	return i != 0;
 }
 
-static bool cuw_read_chunk(const struct cuw_region *r, u32 idx, struct cuw_addr_chunk *out)
+struct cuw_page_stream {
+	const u8 __user *user;
+	u32 left;
+	u32 pos, nibbles;
+	u8 buf[256];
+};
+
+static int cuw_nibble(struct cuw_page_stream *s)
 {
-	return !copy_from_user(out,
-			       u64_to_user_ptr(r->user_addr + r->hdr.addr_chunks_off +
-					       (u64)idx * sizeof(*out)),
-			       sizeof(*out));
+	u32 pos;
+
+	if (s->pos == s->nibbles) {
+		u32 bytes = min_t(u32, s->left, sizeof(s->buf));
+
+		if (!bytes || copy_from_user(s->buf, s->user, bytes))
+			return -1;
+		s->user += bytes;
+		s->left -= bytes;
+		s->pos = 0;
+		s->nibbles = bytes * 2;
+	}
+	pos = s->pos++;
+	return (s->buf[pos / 2] >> (4 * (pos & 1))) & 15;
+}
+
+static bool cuw_read_chunk(struct cuw_page_stream *s, u32 *len, u16 *idx)
+{
+	int tag = cuw_nibble(s);
+	u32 value, count;
+
+	/* Padding before the target, exhaustion and faults are all misses. */
+	if (tag < 0 || tag == 0xf)
+		return false;
+	count = tag == 0xe ? 7 : (tag < 8 || tag == 0xc) ? 2 : 4;
+	value = tag;
+	while (count--) {
+		int digit = cuw_nibble(s);
+
+		if (digit < 0)
+			return false;
+		value = (value << 4) | digit;
+	}
+	if (tag < 8) {
+		*len = (value >> 4) + 1;
+		*idx = value & 15;
+	} else if (tag < 0xc) {
+		*len = ((value >> 8) & 0x3ff) + 1;
+		*idx = value & 0xff;
+	} else if (tag == 0xc) {
+		*len = (value & 0xff) + 1;
+		*idx = CUW_CDE_NONE;
+	} else if (tag == 0xd) {
+		*len = ((value >> 4) & 0xfff) + 1;
+		*idx = value & 15;
+	} else {
+		*len = ((value >> 16) & 0xfff) + 1;
+		*idx = value & 0xffff;
+	}
+	return true;
 }
 
 enum cuw_rule_result {
@@ -114,51 +167,44 @@ static enum cuw_rule_result cuw_table_rule(const struct cuw_region *r, u64 ip,
 					   struct cuw_rule *rule)
 {
 	const struct cuw_table_hdr *h = &r->hdr;
-	struct cuw_addr_chunk cur, midc;
 	u64 off = ip - r->start, chunk_start;
-	u32 page = off >> 16, bounds[2], lo, hi;
-	u16 off_low = off & 0xffff;
+	u32 page = off >> CUW_PAGE_SHIFT, span[2];
+	u32 target = off & (CUW_PAGE_SIZE - 1);
+	struct cuw_page_stream chunks;
 	struct cuw_stream stream;
 	struct cuw_cde c;
+	u32 cur = 0, len, limit;
+	u16 idx;
 
 	if (off >= h->code_end || page >= h->nr_pages)
 		return CUW_RULE_MISS;
-	if (copy_from_user(bounds, u64_to_user_ptr(r->user_addr + h->page_dir_off +
-						   page * sizeof(u32)), sizeof(bounds)))
+	if (copy_from_user(span, u64_to_user_ptr(r->user_addr + h->page_dir_off +
+						 page * sizeof(u32)), sizeof(span)))
 		return CUW_RULE_MISS;
-	lo = bounds[0];
-	hi = bounds[1];
-	if (lo > hi || hi > h->nr_addr_chunks)
+	if (span[0] > span[1] || span[1] > h->chunk_stream_size)
 		return CUW_RULE_MISS;
-	if (lo < hi && !cuw_read_chunk(r, lo, &cur))
-		return CUW_RULE_MISS;
-	if (lo == hi || off_low < cur.start_low) {
-		/* Only a multi-FRE chunk from the previous page can straddle. */
-		if (!lo || !page || !cuw_read_chunk(r, lo - 1, &cur))
+	chunks.user = u64_to_user_ptr(r->user_addr + h->chunk_stream_off + span[0]);
+	chunks.left = span[1] - span[0];
+	chunks.pos = 0;
+	chunks.nibbles = 0;
+	limit = min(CUW_PAGE_SIZE, h->code_end - (page << CUW_PAGE_SHIFT));
+	while (cur < limit) {
+		if (!cuw_read_chunk(&chunks, &len, &idx) || len > limit - cur)
 			return CUW_RULE_MISS;
-		chunk_start = ((u64)(page - 1) << 16) | cur.start_low;
-	} else {
-		while (hi - lo > 1) {
-			u32 mid = lo + (hi - lo) / 2;
-
-			if (!cuw_read_chunk(r, mid, &midc))
-				return CUW_RULE_MISS;
-			if (midc.start_low <= off_low) {
-				lo = mid;
-				cur = midc;
-			} else {
-				hi = mid;
-			}
-		}
-		chunk_start = ((u64)page << 16) | cur.start_low;
+		if (cur + len > target)
+			break;
+		cur += len;
 	}
-	if (cur.cde_idx == CUW_CDE_STOP)
+	if (cur >= limit)
+		return CUW_RULE_MISS;
+	chunk_start = ((u64)page << CUW_PAGE_SHIFT) + cur;
+	if (idx == CUW_CDE_STOP)
 		return CUW_RULE_STOP;
-	if (cur.cde_idx == CUW_CDE_NONE || cur.cde_idx >= h->nr_cdes)
+	if (idx == CUW_CDE_NONE || idx >= h->nr_cdes)
 		return CUW_RULE_MISS;
 	if (copy_from_user(&c,
 			   u64_to_user_ptr(r->user_addr + h->cdes_off +
-					   (u64)cur.cde_idx * sizeof(c)),
+					   (u64)idx * sizeof(c)),
 			   sizeof(c)))
 		return CUW_RULE_MISS;
 	if (c.fre_off >= h->fre_data_size)

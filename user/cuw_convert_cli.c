@@ -12,7 +12,7 @@ int main(int argc, char **argv)
 	FILE *out;
 
 	if (argc != 3) {
-		fprintf(stderr, "usage: cuw_convert INPUT OUTPUT.cuw2\n");
+		fprintf(stderr, "usage: cuw_convert INPUT OUTPUT.cuw3\n");
 		return 2;
 	}
 	p = file_bytes(argv[1], &size);
@@ -38,11 +38,12 @@ int main(int argc, char **argv)
 		perror(argv[2]);
 		return 1;
 	}
-	printf("%s=%zu CUW2=%u %s=%u skipped=%u chunks=%u unique_CDEs=%u "
-	       "dedup=%.2fx image_base=%#llx\n",
+	printf("%s=%zu CUW3=%u %s=%u skipped=%u nr_pages=%u stream_bytes=%u ",
 	       pe ? ".pdata+.xdata" : ".eh_frame", c.source_bytes,
 	       c.table->total_size, pe ? "functions" : "FDEs", c.functions,
-	       c.skipped, c.table->nr_addr_chunks, c.table->nr_cdes,
+	       c.skipped, c.table->nr_pages, c.table->chunk_stream_size);
+	printf("entries=%u bits/entry=%.2f unique_CDEs=%u dedup=%.2fx image_base=%#llx\n",
+	       c.entries, 8.0 * c.table->chunk_stream_size / c.entries, c.table->nr_cdes,
 	       c.table->nr_cdes ? (double)c.chunks / c.table->nr_cdes : 0.0,
 	       (unsigned long long)c.image_base);
 	release(a.data, a.size);

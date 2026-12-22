@@ -18,6 +18,7 @@ struct cuw_conversion {
 	size_t source_bytes;
 	uint32_t functions, skipped;
 	uint32_t chunks; /* CDE references, excluding gaps and stops */
+	uint32_t entries; /* stream entries, including gaps and stops */
 };
 
 int cuw_dwarf(struct cuw_conversion *out, const void *image, size_t size);

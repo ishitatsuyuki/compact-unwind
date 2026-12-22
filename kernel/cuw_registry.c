@@ -310,14 +310,12 @@ static int cuw_validate_hdr(const struct cuw_table_hdr *h, u32 size)
 {
 	if (h->magic != CUW_TABLE_MAGIC || h->version != CUW_TABLE_VERSION ||
 	    h->arch != CUW_NATIVE_ARCH || h->total_size != size ||
-	    !h->code_end || h->nr_pages != ((h->code_end - 1) >> 16) + 1 ||
-	    !h->nr_addr_chunks || h->nr_cdes > CUW_CDE_STOP ||
+	    !h->code_end || h->nr_pages != ((h->code_end - 1) >> CUW_PAGE_SHIFT) + 1 ||
+	    !h->chunk_stream_size || h->nr_cdes > CUW_CDE_STOP ||
 	    h->page_dir_off < sizeof(*h) || !IS_ALIGNED(h->page_dir_off, sizeof(u32)) ||
-	    h->page_dir_off + (h->nr_pages + 1ULL) * sizeof(u32) > h->addr_chunks_off ||
-	    !IS_ALIGNED(h->addr_chunks_off, __alignof__(struct cuw_addr_chunk)) ||
+	    h->page_dir_off + (h->nr_pages + 1ULL) * sizeof(u32) > h->chunk_stream_off ||
+	    h->chunk_stream_off + (u64)h->chunk_stream_size > h->cdes_off ||
 	    !IS_ALIGNED(h->cdes_off, __alignof__(struct cuw_cde)) ||
-	    h->addr_chunks_off + (u64)h->nr_addr_chunks * sizeof(struct cuw_addr_chunk) >
-	    h->cdes_off ||
 	    h->cdes_off + (u64)h->nr_cdes * sizeof(struct cuw_cde) > h->fre_data_off ||
 	    h->fre_data_off + (u64)h->fre_data_size > size)
 		return -EINVAL;
@@ -346,7 +344,7 @@ static int cuw_prepare_table(struct cuw_region *r, const struct cuw_reg_table_re
 	if (copy_from_user(&first, dir, sizeof(first)) ||
 	    copy_from_user(&last, dir + r->hdr.nr_pages, sizeof(last)))
 		return -EFAULT;
-	if (first || last != r->hdr.nr_addr_chunks)
+	if (first || last != r->hdr.chunk_stream_size)
 		return -EINVAL;
 	r->start = req->code_base;
 	r->end = r->start + req->code_size;

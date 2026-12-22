@@ -63,31 +63,40 @@ static int expect(uintptr_t pc, uintptr_t caller, unsigned int mask)
 
 static int boundaries(void)
 {
-	enum { BASE = 0x10000000, IP = BASE + 16 * 4096 };
+	enum { BASE = 0x10000000, IP = BASE + 16 * CUW_PAGE_SIZE, SECOND = 262 };
 	struct cuw_region regions[17], *r = &regions[16];
 	struct cuw_row row = { .cfa = 16, .ra = -8 };
 	struct fixture {
 		struct cuw_table_hdr h;
 		uint32_t dir[3];
-		struct cuw_addr_chunk chunks[5];
-		struct cuw_cde cdes[2];
-		uint8_t data[9];
+		uint8_t stream[SECOND + 9];
+		struct cuw_cde cdes[3];
+		uint8_t data[12];
 	} table = {
 		.h = { .magic = CUW_TABLE_MAGIC, .version = CUW_TABLE_VERSION,
 		       .arch = CUW_ARCH_X86_64, .total_size = sizeof(table),
-		       .code_end = 65536 + 96, .nr_pages = 2,
+		       .code_end = CUW_PAGE_SIZE + 96, .nr_pages = 2,
 		       .page_dir_off = offsetof(struct fixture, dir),
-		       .nr_addr_chunks = 5, .addr_chunks_off = offsetof(struct fixture, chunks),
-		       .nr_cdes = 2, .cdes_off = offsetof(struct fixture, cdes),
-		       .fre_data_size = 9, .fre_data_off = offsetof(struct fixture, data) },
-		.dir = { 0, 2, 5 },
-		.chunks = { { 0, CUW_CDE_NONE }, { 65536 - 32, 0 }, { 16, 1 },
-			    { 64, CUW_CDE_NONE }, { 80, CUW_CDE_STOP } },
-		.cdes = { { 0, 2, 0, CUW_CDE_F_SIGNAL_FRAME }, { 6, 1, 0, 0 } },
-		.data = { 0, 0, 1, 33, 0, 3, 0, 0, 4 },
+		       .chunk_stream_size = sizeof(table.stream),
+		       .chunk_stream_off = offsetof(struct fixture, stream),
+		       .nr_cdes = 3, .cdes_off = offsetof(struct fixture, cdes),
+		       .fre_data_size = sizeof(table.data),
+		       .fre_data_off = offsetof(struct fixture, data) },
+		.dir = { 0, SECOND, sizeof(table.stream) },
+		.stream = {
+			/* 170 one-byte T0 entries, then a 3638-byte long hot
+			 * entry crossing the refill, warm (256), T0 (32), pad.
+			 */
+			[255] = 0xed, 0x53, 0x82, 0xff, 0x20, 0xf1, 0xf0,
+			/* T0 (16), T0 (48), gap (16), STOP (16), pad. */
+			[SECOND] = 0xf0, 0x21, 0x2f, 0x0c, 0xef, 0x00, 0xff, 0xff, 0xfe,
+		},
+		.cdes = { { 0, 1, 0, CUW_CDE_F_SIGNAL_FRAME },
+			  { 3, 2, 0, CUW_CDE_F_SIGNAL_FRAME }, { 9, 1, 0, 0 } },
+		.data = { 0, 0, 1, 0, 0, 1, 1, 0, 3, 0, 0, 4 },
 	};
 	struct cuw_reg_table_req t = {
-		.code_base = BASE, .code_size = 65536 + 128,
+		.code_base = IP - CUW_PAGE_SIZE, .code_size = CUW_PAGE_SIZE + 128,
 		.table_addr = (uintptr_t)&table, .table_size = sizeof(table),
 	};
 	struct cuw_interp_desc bad = {
@@ -98,19 +107,44 @@ static int boundaries(void)
 	CHECK(ioctl(fd, CUW_IOC_REG_INTERP, &bad) < 0 && errno == EINVAL);
 	bad.insns[0].op = CUW_BC_STOP;
 	CHECK(!ioctl(fd, CUW_IOC_REG_INTERP, &bad));
+	table.dir[0]++;
+	CHECK(ioctl(fd, CUW_IOC_REG_TABLE, &t) < 0 && errno == EINVAL);
+	table.dir[0]--;
+	table.h.chunk_stream_size = UINT32_MAX;
+	CHECK(ioctl(fd, CUW_IOC_REG_TABLE, &t) < 0 && errno == EINVAL);
+	table.h.chunk_stream_size = sizeof(table.stream);
+	table.h.nr_pages = 1;
+	CHECK(ioctl(fd, CUW_IOC_REG_TABLE, &t) < 0 && errno == EINVAL);
+	table.h.nr_pages = 2;
 	table.dir[2]--;
 	CHECK(ioctl(fd, CUW_IOC_REG_TABLE, &t) < 0 && errno == EINVAL);
 	table.dir[2]++;
 	table.h.code_end = t.code_size + 1;
 	CHECK(ioctl(fd, CUW_IOC_REG_TABLE, &t) < 0 && errno == EINVAL);
-	table.h.code_end = 65536 + 96;
+	table.h.code_end = CUW_PAGE_SIZE + 96;
 	CHECK(!ioctl(fd, CUW_IOC_REG_TABLE, &t));
 	CHECK(!install(CUW_BC_SWITCH_EXACT_IP));
 	stack[0] = 0x1111;
 	stack[1] = 0x2222;
 	stack[2] = 0x3333;
 	stack[3] = 0x4444;
-	/* The FRE at +33 is relative to the previous page's chunk at IP - 32. */
+	/* Mutate user memory after registration. Use uncached PCs. */
+	table.dir[1] = sizeof(table.stream) + 1;
+	CHECK(!expect(IP - 1, 0, 0));
+	CHECK(!expect(IP, 0, 0));
+	table.dir[1] = 256; /* truncated long entry at the refill */
+	CHECK(!expect(IP - 33, 0, 0));
+	table.dir[1] = SECOND;
+	table.stream[SECOND] = 0xff; /* pad in the low nibble */
+	CHECK(!expect(IP, 0, 0));
+	table.stream[SECOND] = 0xfd; /* length exceeds remaining code */
+	CHECK(!expect(IP, 0, 0));
+	table.stream[SECOND] = 0xf0;
+	CHECK(!expect(IP - 289, stack[3], CUW_USED_TABLE));
+	CHECK(!expect(IP - 288, stack[3], CUW_USED_TABLE));
+	CHECK(!expect(IP - 33, stack[3], CUW_USED_TABLE));
+	CHECK(!expect(IP - 1, stack[0], CUW_USED_TABLE));
+	/* Page two repeats the active rule and rebases the next FRE to +1. */
 	CHECK(!expect(IP, stack[0], CUW_USED_TABLE));
 	CHECK(!expect(IP + 1, stack[2], CUW_USED_TABLE));
 	CHECK(!expect(IP + 16, stack[3], CUW_USED_TABLE));
@@ -120,6 +154,9 @@ static int boundaries(void)
 	stack[5] = 0x5555;
 	q.flags = 0;
 	CHECK(!expect(IP + 79, stack[5], CUW_USED_FP_FALLBACK));
+	table.dir[2]--; /* truncated full escape must allow fallback */
+	CHECK(!expect(IP + 80, stack[5], CUW_USED_FP_FALLBACK));
+	table.dir[2]++;
 	CHECK(!expect(IP + 80, 0, 0));
 	CHECK(!expect(IP + 95, 0, 0));
 	CHECK(!expect(IP + 96, stack[5], CUW_USED_FP_FALLBACK));
@@ -259,6 +296,6 @@ int main(void)
 	CHECK(!runtime());
 	CHECK(!modules());
 	close(fd);
-	puts("PASS CUW2 page boundaries, STOP vs FP fallback, VM, JIT overlap and refresh");
+	puts("PASS CUW3 page boundaries, STOP vs FP fallback, VM, JIT overlap and refresh");
 	return 0;
 }

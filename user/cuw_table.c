@@ -8,7 +8,7 @@ struct span {
 
 struct descriptor {
 	struct cuw_cde cde;
-	uint32_t length, next;
+	uint32_t length, next, refs, rank;
 };
 
 static int width(int32_t v)
@@ -125,30 +125,45 @@ static int encode_chunk(struct builder *b, struct cuw_row *r, uint32_t n,
 		}
 		d = &b->dict[b->unique++];
 		*d = (struct descriptor){
-			{ b->used, n, type, flags }, len, b->hash[hash]
+			.cde = { b->used, n, type, flags },
+			.length = len, .next = b->hash[hash]
 		};
 		b->used += len;
 		idx = b->hash[hash] = b->unique;
 	}
+	b->dict[idx - 1].refs++;
 	return add_span(b, r->pc, end, idx - 1);
 }
 
-/* Bound multi-row runs at FRE boundaries even for unusually large FDEs.
- * A single long row can be repeated across any number of pages.
+static uint32_t page_limit(uint32_t start, uint32_t end)
+{
+	uint32_t left = CUW_PAGE_SIZE - (start & (CUW_PAGE_SIZE - 1));
+
+	return end - start > left ? start + left : end;
+}
+
+/* Split before interning the FREs. Reuse the last consumed row when
+ * its rule remains active across the boundary.
  */
 static int chunk(struct builder *b, struct cuw_row *r, uint32_t n,
 		 uint32_t end, uint8_t flags)
 {
 	while (n) {
-		uint32_t take = n;
+		uint32_t limit = page_limit(r->pc, end);
+		uint32_t take = 1;
 
-		if (end - r->pc > UINT16_MAX && n > 1) {
-			take = 1;
-			while (take + 1 < n && r[take + 1].pc - r->pc <= UINT16_MAX)
-				take++;
-		}
-		if (encode_chunk(b, r, take, take < n ? r[take].pc : end, flags))
+		while (take < n && r[take].pc < limit)
+			take++;
+		if (r->reg == CUW_ROW_STOP) {
+			if (add_span(b, r->pc, limit, CUW_CDE_STOP))
+				return -1;
+		} else if (encode_chunk(b, r, take, limit, flags)) {
 			return -1;
+		}
+		if (limit < end && (take == n || r[take].pc != limit)) {
+			take--;
+			r[take].pc = limit;
+		}
 		r += take;
 		n -= take;
 	}
@@ -167,7 +182,7 @@ int cuw_function(struct builder *b, struct cuw_row *r, unsigned int n,
 	while (i < n) {
 		if (r[i].reg > CUW_CFA_REG_FP) {
 			if (r[i].reg == CUW_ROW_STOP &&
-			    add_span(b, r[i].pc, i + 1 < n ? r[i + 1].pc : end, CUW_CDE_STOP))
+			    chunk(b, r + i, 1, i + 1 < n ? r[i + 1].pc : end, flags))
 				return -1;
 			i++;
 			continue;
@@ -209,23 +224,81 @@ static void sift(struct span *v, uint32_t i, uint32_t n)
 	v[i] = x;
 }
 
-/* Spans, including gaps, partition [0, code_end). A straddling
- * multi-FRE span keeps its original base and precedes dir[page].
+/* Reuse the hash buckets as a min-heap of descriptor IDs. For equal
+ * counts prefer the descriptor encountered first.
  */
-static uint32_t emit_span(uint32_t *dir, struct cuw_addr_chunk *a, uint32_t n,
-			  struct span s, int repeat)
+static int colder(const struct descriptor *d, uint32_t a, uint32_t b)
 {
-	uint32_t page = s.start >> 16;
+	return d[a].refs != d[b].refs ? d[a].refs < d[b].refs : a > b;
+}
 
-	if (!(s.start & 0xffff))
-		dir[page] = n;
-	a[n++] = (struct cuw_addr_chunk){ s.start, s.idx };
-	while (page < ((s.end - 1) >> 16)) {
-		dir[++page] = n;
-		if (repeat)
-			a[n++] = (struct cuw_addr_chunk){ 0, s.idx };
+static void rank_cdes(struct builder *b)
+{
+	uint32_t *heap = b->hash, n = b->unique, i;
+	struct descriptor *d = b->dict;
+
+	for (i = 0; i < n; i++) {
+		uint32_t j = i;
+
+		while (j && colder(d, i, heap[(j - 1) / 2])) {
+			heap[j] = heap[(j - 1) / 2];
+			j = (j - 1) / 2;
+		}
+		heap[j] = i;
 	}
-	return n;
+	while (n) {
+		uint32_t id = heap[0], last = heap[--n], j;
+
+		d[id].rank = n;
+		for (i = 0; (j = 2 * i + 1) < n; i = j) {
+			if (j + 1 < n && colder(d, heap[j + 1], heap[j]))
+				j++;
+			if (!colder(d, heap[j], last))
+				break;
+			heap[i] = heap[j];
+		}
+		heap[i] = last;
+	}
+}
+
+struct writer {
+	uint8_t *base, *p;
+	uint32_t *dir, entries;
+	int high;
+};
+
+static void nibbles(struct writer *w, uint32_t value, unsigned int count)
+{
+	while (count) {
+		uint8_t digit = (value >> (4 * --count)) & 15;
+
+		if (w->high)
+			*w->p++ |= digit << 4;
+		else
+			*w->p = digit;
+		w->high ^= 1;
+	}
+}
+
+static void emit(struct writer *w, uint32_t start, uint32_t end, uint16_t idx)
+{
+	uint32_t len = end - start, v = len - 1;
+
+	w->entries++;
+	if (!(start & (CUW_PAGE_SIZE - 1)))
+		w->dir[start >> CUW_PAGE_SHIFT] = w->p - w->base;
+	if (len <= 128 && idx < 16)
+		nibbles(w, (v << 4) | idx, 3);
+	else if (len <= 256 && idx == CUW_CDE_NONE)
+		nibbles(w, 0xc00 | v, 3);
+	else if (len <= 1024 && idx < 256)
+		nibbles(w, 0x80000 | (v << 8) | idx, 5);
+	else if (idx < 16)
+		nibbles(w, 0xd0000 | (v << 4) | idx, 5);
+	else
+		nibbles(w, 0xe0000000U | (v << 16) | idx, 8);
+	if (w->high && !(end & (CUW_PAGE_SIZE - 1)))
+		nibbles(w, 0xf, 1);
 }
 
 int cuw_finish(struct builder *b)
@@ -233,9 +306,9 @@ int cuw_finish(struct builder *b)
 	struct cuw_conversion *out = b->out;
 	struct span *s = b->spans;
 	struct cuw_table_hdr *h;
-	struct cuw_addr_chunk *a;
+	struct writer w;
 	struct cuw_cde *d;
-	uint32_t i, n = 0, end = 0;
+	uint32_t i, end = 0;
 	uint32_t pages, *dir, refs = 0;
 	uint64_t size;
 
@@ -253,52 +326,58 @@ int cuw_finish(struct builder *b)
 	for (i = 1; i < b->count; i++)
 		if (s[i].start < s[i - 1].end)
 			return -1;
-	pages = ((s[b->count - 1].end - 1) >> 16) + 1;
-	/* At most one gap per span and one extra chunk per page boundary. */
+	pages = ((s[b->count - 1].end - 1) >> CUW_PAGE_SHIFT) + 1;
+	/* Each entry takes at most four bytes, including any page pad.
+	 * Allow one gap per span and one extra gap per page boundary.
+	 */
 	size = sizeof(*h) + (pages + 1) * sizeof(*dir) +
-	       (2ULL * b->count + pages - 1) * sizeof(*a) +
-	       b->unique * sizeof(*d) + b->used;
+	       (2ULL * b->count + pages - 1) * 4 + b->unique * sizeof(*d) + b->used;
 	if (size > UINT32_MAX)
 		return -1;
 	h = out->alloc(out->opaque, size);
 	if (!h)
 		return -1;
 	dir = (void *)(h + 1);
-	a = (void *)(dir + pages + 1);
+	w = (struct writer){ .base = (void *)(dir + pages + 1), .dir = dir };
+	w.p = w.base;
+	rank_cdes(b);
 	for (i = 0; i < b->count; i++) {
 		uint16_t idx = s[i].idx;
 
-		if (s[i].start > end) {
-			struct span gap = { end, s[i].start, CUW_CDE_NONE };
+		while (end < s[i].start) {
+			uint32_t limit = page_limit(end, s[i].start);
 
-			n = emit_span(dir, a, n, gap, 1);
+			emit(&w, end, limit, CUW_CDE_NONE);
+			end = limit;
 		}
-		if (idx == CUW_CDE_STOP) {
-			n = emit_span(dir, a, n, s[i], 1);
-		} else {
-			uint32_t first = n;
-
-			n = emit_span(dir, a, n, s[i], b->dict[idx].cde.nr_fres == 1);
-			refs += n - first;
+		if (idx != CUW_CDE_STOP) {
+			idx = b->dict[idx].rank;
+			refs++;
 		}
+		emit(&w, end, s[i].end, idx);
 		end = s[i].end;
 	}
-	dir[pages] = n;
-	d = (void *)(a + n);
+	if (w.high)
+		nibbles(&w, 0xf, 1);
+	dir[pages] = w.p - w.base;
+	while ((w.p - w.base) % 4)
+		*w.p++ = 0;
+	d = (void *)w.p;
 	for (i = 0; i < b->unique; i++)
-		d[i] = b->dict[i].cde;
+		d[b->dict[i].rank] = b->dict[i].cde;
 	copy_bytes(d + b->unique, b->data, b->used);
 	*h = (struct cuw_table_hdr){
 		.magic = CUW_TABLE_MAGIC, .version = CUW_TABLE_VERSION,
-		.arch = CUW_ARCH_X86_64, .nr_addr_chunks = n,
+		.arch = CUW_ARCH_X86_64, .chunk_stream_size = dir[pages],
 		.code_end = end, .nr_pages = pages, .page_dir_off = sizeof(*h),
-		.addr_chunks_off = (uint8_t *)a - (uint8_t *)h, .nr_cdes = b->unique,
+		.chunk_stream_off = w.base - (uint8_t *)h, .nr_cdes = b->unique,
 		.cdes_off = (uint8_t *)d - (uint8_t *)h,
 		.fre_data_size = b->used,
 		.fre_data_off = (uint8_t *)(d + b->unique) - (uint8_t *)h,
 	};
 	h->total_size = h->fre_data_off + b->used;
 	out->chunks = refs;
+	out->entries = w.entries;
 	out->table = h;
 	return 0;
 }

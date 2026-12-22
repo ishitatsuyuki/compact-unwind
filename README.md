@@ -5,9 +5,10 @@ of Linux's deferred user-space unwinding infrastructure (`CONFIG_UNWIND_USER=y`)
 
 ## Features
 
-- **Compact Unwind Format (`CUW2`)**: 64 KiB page index and 4-byte chunks
-  with deduplicated frame rules and user/file-backed tables cached by
-  converter revision and ELF GNU Build-ID or file content hash using atomic renames.
+- **CUW3** indexes self-contained 4 KiB code pages. Each page packs chunk lengths
+  and frequency-ranked descriptor indices into 12, 20 or 32 bits per entry,
+  low nibble first. Explicit gaps allow frame-pointer fallback. An undefined
+  return address stops the walk.
 - **DWARF & PE Conversion**: Pure-C ELF64 `.eh_frame` and PE64 `.pdata`/`.xdata`
   converters with prologue/body/epilogue chunking and CDE deduplication.
 - **Stack switches** use bounded interpreter bytecode for `sigaltstack`
@@ -55,6 +56,22 @@ make user tests
 make bpf   # generates bpf/vmlinux.h from /sys/kernel/btf/vmlinux and builds bpf/cuw_deferred.bpf.o
 ```
 
+### Converting a binary
+
+```bash
+user/cuw_convert user/cuw_agent.so /tmp/agent.cuw3
+```
+
+The summary reports the total table size, page count, packed stream size,
+entry count and descriptor deduplication ratio. Bits per entry equals eight
+times the stream byte count divided by the entry count, including page
+padding in the numerator and gaps and stops in the denominator.
+
+The agent caches file-backed tables
+under `/tmp/cuw-cache/v4-*.cuw3`, keyed by ELF GNU Build-ID or file content
+hash and published by atomic rename. Rebuild the agent and kernel module
+together. Older table versions are rejected.
+
 ## Quick Start
 
 Warning: This makes use of function hooking. Doing this on game processes with anti-cheat will get you banned.
@@ -83,8 +100,11 @@ Alternatively, you can run the standalone BPF kfunc profiler demo or the test su
 # Sample deferred user stack traces via BPF kfunc at 1000 Hz
 sudo user/cuw_bpf_prof --pid <PID> --freq 1000 --duration 5 --max-samples 10 --obj bpf/cuw_deferred.bpf.o
 
-# Run unit & device tests
+# Run unit and device tests
+make check
 make check-device
+# Additional runtime tests require Python, Lua, LuaJIT, Node.js and Go
+make check-runtimes
 ```
 
 See [DESIGN.md](DESIGN.md) for the full binary format and architecture specification.

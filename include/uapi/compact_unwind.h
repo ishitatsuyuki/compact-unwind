@@ -27,8 +27,10 @@ typedef int64_t  __s64;
 #define CUW_DEVICE_NAME         "compact_unwind"
 #define CUW_DEVICE_PATH         "/dev/compact_unwind"
 
-#define CUW_TABLE_MAGIC         0x32575543U /* "CUW2" */
-#define CUW_TABLE_VERSION       2U
+#define CUW_TABLE_MAGIC         0x33575543U /* "CUW3" */
+#define CUW_TABLE_VERSION       3U
+#define CUW_PAGE_SHIFT          12U
+#define CUW_PAGE_SIZE           (1U << CUW_PAGE_SHIFT) /* 4096 */
 
 #define CUW_ARCH_X86_64         1U
 #define CUW_ARCH_ARM64          2U
@@ -80,12 +82,39 @@ static inline __u8 cuw_make_rule(__u8 cfa_reg, __u8 has_ra, __u8 has_fp,
 }
 
 /*
- * CUW2 Binary Table Header
- * Followed by:
- *   - __u32                 page_dir[nr_pages + 1]    (at page_dir_off)
- *   - struct cuw_addr_chunk addr_chunks[nr_addr_chunks] (at addr_chunks_off)
- *   - struct cuw_cde        cdes[nr_cdes]               (at cdes_off)
- *   - __u8                  fre_data[fre_data_size]     (at fre_data_off)
+ * CUW3 binary table (48-byte header, all section offsets in bytes).
+ *   __u32 page_dir[nr_pages + 1] (4-byte aligned)
+ *   __u8 chunk_stream[chunk_stream_size] followed by alignment padding
+ *   struct cuw_cde cdes[nr_cdes]
+ *   __u8 fre_data[fre_data_size]
+ *
+ * page_dir contains byte offsets into chunk_stream, from page_dir[0] = 0
+ * to page_dir[nr_pages] = chunk_stream_size. Each self-contained 4 KiB
+ * page p uses [page_dir[p], page_dir[p + 1]), starting at cur = 0.
+ * Entries cover [cur, cur + len) in order, including gaps, up to the
+ * page end or code_end. Advance cur by len after each entry.
+ *
+ * Pack low nibble first (byte & 0xf, then byte >> 4). Within an entry,
+ * n0 is the tag, n1..n7 follow in stream order. Fields use most
+ * significant nibble first. CDEs are ranked by descending references.
+ *
+ * 0x0..0x7 (3 nibbles, hot)
+ *   len = (((n0 & 7) << 4) | n1) + 1                  (1..128)
+ *   cde_idx = n2                                       (top 16)
+ * 0x8..0xb (5 nibbles, warm)
+ *   len = (((n0 & 3) << 8) | (n1 << 4) | n2) + 1      (1..1024)
+ *   cde_idx = (n3 << 4) | n4                           (top 256)
+ * 0xc (3 nibbles, gap)
+ *   len = ((n1 << 4) | n2) + 1                         (1..256)
+ *   cde_idx = CUW_CDE_NONE
+ * 0xd (5 nibbles, long hot)
+ *   len = ((n1 << 8) | (n2 << 4) | n3) + 1             (1..4096)
+ *   cde_idx = n4                                       (top 16)
+ * 0xe (8 nibbles, full escape)
+ *   len = ((n1 << 8) | (n2 << 4) | n3) + 1             (1..4096)
+ *   cde_idx = (n4 << 12) | (n5 << 8) | (n6 << 4) | n7 (includes STOP and NONE)
+ * 0xf (1 nibble, end of page)
+ *   Only as the final high nibble after an odd number of nibbles.
  */
 struct cuw_table_hdr {
 	__u32 magic;
@@ -93,20 +122,14 @@ struct cuw_table_hdr {
 	__u16 arch;
 	__u32 code_end; /* exclusive end offset relative to code_base */
 	__u32 total_size;
-	__u32 nr_addr_chunks;
-	__u32 addr_chunks_off;
+	__u32 chunk_stream_size;
+	__u32 chunk_stream_off;
 	__u32 nr_cdes;
 	__u32 cdes_off;
 	__u32 fre_data_size;
 	__u32 fre_data_off;
-	__u32 nr_pages; /* number of 64 KiB pages covering [0, code_end) */
-	__u32 page_dir_off; /* byte offset of first chunk index per page */
-};
-
-/* Sorted by code offset. The directory supplies the high 16 bits. */
-struct cuw_addr_chunk {
-	__u16 start_low; /* byte offset within the 64 KiB page */
-	__u16 cde_idx;   /* CDE index, CUW_CDE_STOP or CUW_CDE_NONE */
+	__u32 nr_pages; /* ((code_end - 1) >> CUW_PAGE_SHIFT) + 1 */
+	__u32 page_dir_off; /* byte offset of page_dir */
 };
 
 /*
@@ -283,8 +306,8 @@ struct cuw_interp_desc {
 struct cuw_reg_table_req {
 	__u64 code_base;       /* runtime VA corresponding to code offset zero */
 	__u64 code_size;       /* VA span of executable mapping */
-	__u64 table_addr;      /* user VA of CUW2 table blob */
-	__u32 table_size;      /* byte size of CUW2 table blob */
+	__u64 table_addr;      /* user VA of CUW3 table blob */
+	__u32 table_size;      /* byte size of CUW3 table blob */
 	__u32 id;              /* out: assigned table id */
 };
 
