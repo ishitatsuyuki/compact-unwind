@@ -20,6 +20,9 @@
 #define CUW_NO_FP BIT(0)
 #define CUW_CACHE_SETS_SHIFT 12U
 #define CUW_CACHE_SETS (1U << CUW_CACHE_SETS_SHIFT)
+#define CUW_RANGE_SETS_SHIFT 9U
+#define CUW_RANGE_SETS (1U << CUW_RANGE_SETS_SHIFT)
+#define CUW_RANGE_BLOCK_SHIFT 6U
 #define CUW_MAX_JIT_SLOTS 64U
 
 /* Cached rule flags (bits 8..13 hold the 6-bit JIT slot index) */
@@ -33,9 +36,9 @@
 #define CUW_RC_JIT_SLOT_SHIFT 8U
 #define CUW_RC_JIT_SLOT_MASK  0x3FU
 
-/* Two 32-byte entries pack into one 64-byte cache line (2-way set associative). */
+/* Two 32-byte entries pack into one 64-byte cache line (per-CPU, 2-way). */
 struct cuw_rule_cache_entry {
-	u32 seq;
+	u32 mm_id;
 	u32 mm_gen;
 	u64 ip;
 	u64 jit_gen;
@@ -51,6 +54,32 @@ struct cuw_rule_cache_set {
 	struct cuw_rule_cache_entry way[2];
 } __aligned(64);
 
+/* Two 32-byte range entries pack into one 64-byte cache line (per-CPU, 2-way). */
+struct cuw_range_entry {
+	u64 start;
+	u32 len;
+	u32 mm_id;
+	u32 tbl_gen;
+	u16 flags;
+	s16 cfa;
+	s16 ra;
+	s16 fp;
+	u32 pad;
+};
+
+static_assert(sizeof(struct cuw_range_entry) == 32);
+
+struct cuw_range_set {
+	struct cuw_range_entry way[2];
+} __aligned(64);
+
+struct cuw_pcpu_cache {
+	struct cuw_rule_cache_set sets[CUW_CACHE_SETS];
+	struct cuw_range_set ranges[CUW_RANGE_SETS];
+	u8 rr[CUW_CACHE_SETS];
+	u8 range_rr[CUW_RANGE_SETS];
+};
+
 enum cuw_kind {
 	CUW_TABLE,
 	CUW_SWITCH,
@@ -64,7 +93,8 @@ struct cuw_mm;
 struct cuw_walk {
 	u64 gen, table_gen;
 	u64 sw_min, sw_max;
-	struct cuw_region *jit, *table;
+	u32 mm_id;
+	struct cuw_region *jit, *tables[2];
 };
 
 /* Immutable after publication. A lookup pins the region across user faults. */
@@ -89,14 +119,15 @@ struct cuw_region {
 struct cuw_mm *cuw_current_mm(void);
 u64 cuw_mm_gen(struct cuw_mm *state);
 void cuw_walk_refresh(struct cuw_mm *state, struct cuw_walk *walk);
-struct cuw_rule_cache_set *cuw_mm_cache(struct cuw_mm *state);
 u64 cuw_mm_jit_addr(struct cuw_mm *state, u32 slot);
+int cuw_unwind_cache_init(void);
+void cuw_unwind_cache_exit(void);
 u32 cuw_mm_nr_interps(struct cuw_mm *state);
 struct cuw_region *cuw_next_entry_interp(struct cuw_mm *state, unsigned long *index);
 struct cuw_region *cuw_lookup(struct cuw_mm *state, enum cuw_kind kind, u64 ip);
 struct cuw_region *cuw_lookup_native(struct cuw_mm *state, u64 ip,
 				     struct cuw_region **cached_jit,
-				     struct cuw_region **cached_tbl);
+				     struct cuw_region *cached_tbl[2]);
 void cuw_region_put(struct cuw_region *region);
 void cuw_registry_exit(void);
 long cuw_ioctl(struct file *file, unsigned int cmd, unsigned long arg);

@@ -1,8 +1,11 @@
 // SPDX-License-Identifier: GPL-2.0
 #include <linux/nospec.h>
+#include <linux/percpu.h>
+#include <linux/preempt.h>
 #include <linux/ptrace.h>
 #include <linux/sched/task_stack.h>
 #include <linux/sizes.h>
+#include <linux/slab.h>
 #include <linux/uaccess.h>
 #include <linux/unaligned.h>
 #ifdef CONFIG_ARM64
@@ -107,9 +110,10 @@ static void cuw_init_rule(struct cuw_rule *rule, u8 bits, u8 flags)
 }
 
 static bool cuw_fres(struct cuw_stream *s, u16 nr, u8 type, u8 flags,
-		     u64 pc, struct cuw_rule *rule)
+		     u64 pc, u32 span_len, struct cuw_rule *rule,
+		     u32 *fre_start, u32 *fre_end)
 {
-	u32 i, prev = 0;
+	u32 i, prev = 0, next_at = span_len;
 
 	if (type > CUW_FRE_ADDR_U32)
 		return false;
@@ -118,8 +122,10 @@ static bool cuw_fres(struct cuw_stream *s, u16 nr, u8 type, u8 flags,
 
 		if (!cuw_read(s, 1U << type, &at) || (i && at <= prev))
 			return false;
-		if (at > pc)
+		if (at > pc) {
+			next_at = min(next_at, at);
 			break;
+		}
 		prev = at;
 		if (!cuw_read(s, 1, &bits) || (bits & BIT(7)))
 			return false;
@@ -131,7 +137,13 @@ static bool cuw_fres(struct cuw_stream *s, u16 nr, u8 type, u8 flags,
 		    (rule->has_fp && !cuw_offset(s, size, &rule->fp)))
 			return false;
 	}
-	return i != 0;
+	if (!i)
+		return false;
+	if (fre_start)
+		*fre_start = prev;
+	if (fre_end)
+		*fre_end = next_at;
+	return true;
 }
 
 struct cuw_page_stream {
@@ -221,7 +233,7 @@ static __always_inline u32 cuw_buf_nibble(const u8 *buf, u32 pos)
 }
 
 static bool cuw_scan_page_fast(const u8 *buf, u32 bytes, u32 limit, u32 target,
-			       u32 *out_cur, u16 *out_idx)
+			       u32 *out_cur, u32 *out_len, u16 *out_idx)
 {
 	u32 nibbles = bytes * 2;
 	u32 pos = 0, cur = 0;
@@ -254,6 +266,7 @@ static bool cuw_scan_page_fast(const u8 *buf, u32 bytes, u32 limit, u32 target,
 			return false;
 		if (cur + len > target) {
 			*out_cur = cur;
+			*out_len = len;
 			*out_idx = idx;
 			return true;
 		}
@@ -263,7 +276,8 @@ static bool cuw_scan_page_fast(const u8 *buf, u32 bytes, u32 limit, u32 target,
 }
 
 static enum cuw_rule_result cuw_table_rule(const struct cuw_region *r, u64 ip,
-					   struct cuw_rule *rule)
+					   struct cuw_rule *rule,
+					   u64 *range_start, u32 *range_len)
 {
 	const struct cuw_table_hdr *h = &r->hdr;
 	u64 off = ip - r->start, chunk_start, span_raw, cde_raw;
@@ -272,9 +286,11 @@ static enum cuw_rule_result cuw_table_rule(const struct cuw_region *r, u64 ip,
 	struct cuw_page_stream chunks;
 	struct cuw_stream stream;
 	struct cuw_cde c;
-	u32 cur = 0, len, limit, span_bytes;
+	u32 cur = 0, len = 0, limit, span_bytes, fre_s = 0, fre_e = 0;
 	u16 idx = 0;
 
+	*range_start = 0;
+	*range_len = 0;
 	if (off >= h->code_end || page >= h->nr_pages)
 		return CUW_RULE_NO_RULE;
 	if (get_user(span_raw, (const u64 __user *)(unsigned long)(r->user_addr + h->page_dir_off +
@@ -291,7 +307,7 @@ static enum cuw_rule_result cuw_table_rule(const struct cuw_region *r, u64 ip,
 				   u64_to_user_ptr(r->user_addr + h->chunk_stream_off + span0),
 				   span_bytes))
 			return CUW_RULE_MISS;
-		if (!cuw_scan_page_fast(chunks.buf, span_bytes, limit, target, &cur, &idx))
+		if (!cuw_scan_page_fast(chunks.buf, span_bytes, limit, target, &cur, &len, &idx))
 			return CUW_RULE_MISS;
 	} else {
 		chunks.user = u64_to_user_ptr(r->user_addr + h->chunk_stream_off + span0);
@@ -331,6 +347,8 @@ static enum cuw_rule_result cuw_table_rule(const struct cuw_region *r, u64 ip,
 			rule->ra = c.in.ra;
 		if (rule->has_fp)
 			rule->fp = c.in.fp;
+		*range_start = r->start + chunk_start;
+		*range_len = len;
 		return CUW_RULE_FOUND;
 	}
 	if (c.fre_off >= h->fre_data_size)
@@ -339,8 +357,13 @@ static enum cuw_rule_result cuw_table_rule(const struct cuw_region *r, u64 ip,
 		.user = u64_to_user_ptr(r->user_addr + h->fre_data_off + c.fre_off),
 		.left = h->fre_data_size - c.fre_off,
 	};
-	if (!cuw_fres(&stream, c.nr_fres, c.fre_type, c.flags, off - chunk_start, rule))
+	if (!cuw_fres(&stream, c.nr_fres, c.fre_type, c.flags, off - chunk_start, len,
+		      rule, &fre_s, &fre_e))
 		return CUW_RULE_MISS;
+	if (fre_e > fre_s) {
+		*range_start = r->start + chunk_start + fre_s;
+		*range_len = fre_e - fre_s;
+	}
 	return CUW_RULE_FOUND;
 }
 
@@ -464,7 +487,7 @@ static bool cuw_jit_rule(const struct cuw_jit_region_desc *j, u64 ip, struct cuw
 	if (off - start >= meta.code_size || meta.code_size > j->code_size - start)
 		return false;
 	return cuw_fres(&stream, meta.nr_fres, meta.fre_type, meta.flags,
-			off - start, rule);
+			off - start, meta.code_size, rule, NULL, NULL);
 }
 
 static bool cuw_advance(struct cuw_frame *f, u64 ip, u64 sp, u64 fp, bool exact_ip)
@@ -519,9 +542,43 @@ efault:
 	return cuw_advance(f, ip, cfa, fp, rule->signal);
 }
 
+static DEFINE_PER_CPU(struct cuw_pcpu_cache *, cuw_cpu_cache);
+
+int cuw_unwind_cache_init(void)
+{
+	int cpu;
+
+	for_each_possible_cpu(cpu) {
+		struct cuw_pcpu_cache *c;
+
+		c = kvzalloc_node(sizeof(*c), GFP_KERNEL, cpu_to_node(cpu));
+		if (!c) {
+			cuw_unwind_cache_exit();
+			return -ENOMEM;
+		}
+		per_cpu(cuw_cpu_cache, cpu) = c;
+	}
+	return 0;
+}
+
+void cuw_unwind_cache_exit(void)
+{
+	int cpu;
+
+	for_each_possible_cpu(cpu) {
+		kvfree(per_cpu(cuw_cpu_cache, cpu));
+		per_cpu(cuw_cpu_cache, cpu) = NULL;
+	}
+}
+
 static __always_inline u32 cuw_cache_set_idx(u64 ip)
 {
 	return (u32)((ip * 0x9e3779b97f4a7c15ULL) >> (64 - CUW_CACHE_SETS_SHIFT));
+}
+
+static __always_inline u32 cuw_range_set_idx(u64 block)
+{
+	return (u32)((block * 0x9e3779b97f4a7c15ULL) >> (64 - CUW_RANGE_SETS_SHIFT));
 }
 
 static __always_inline u64 cuw_expected_gen(u16 fl, const struct cuw_walk *walk)
@@ -529,33 +586,58 @@ static __always_inline u64 cuw_expected_gen(u16 fl, const struct cuw_walk *walk)
 	return (fl & (CUW_RC_JIT | CUW_RC_NO_RULE)) ? walk->gen : walk->table_gen;
 }
 
-/* Nonblocking sequence reader shared by the batched and single-frame paths. */
-static __always_inline bool cuw_probe_way(const struct cuw_rule_cache_set *cache,
+/* Lock-free per-CPU exact-IP lookup; caller must hold preempt_disable(). */
+static __always_inline bool cuw_probe_way(const struct cuw_pcpu_cache *cache,
 					  const struct cuw_walk *walk, u64 ip,
 					  struct cuw_rule_cache_entry *hit)
 {
-	const struct cuw_rule_cache_set *set = &cache[cuw_cache_set_idx(ip)];
+	const struct cuw_rule_cache_set *set;
+	u32 mm_id = walk->mm_id;
 	int w;
 
+	if (unlikely(!mm_id))
+		return false;
+	set = &cache->sets[cuw_cache_set_idx(ip)];
 	for (w = 0; w < 2; w++) {
 		const struct cuw_rule_cache_entry *e = &set->way[w];
-		u32 seq;
 
-		/* Pair with smp_store_release() in cuw_cache_store(). */
-		seq = smp_load_acquire(&e->seq);
-		if ((seq & 1) || READ_ONCE(e->ip) != ip)
+		if (e->ip != ip || e->mm_id != mm_id)
 			continue;
-		hit->flags = READ_ONCE(e->flags);
-		if (READ_ONCE(e->mm_gen) != cuw_expected_gen(hit->flags, walk))
+		if (e->mm_gen != cuw_expected_gen(e->flags, walk))
 			continue;
-		hit->jit_gen = READ_ONCE(e->jit_gen);
-		hit->cfa = READ_ONCE(e->cfa);
-		hit->ra = READ_ONCE(e->ra);
-		hit->fp = READ_ONCE(e->fp);
-		/* Finish reading the payload before rechecking the sequence. */
-		smp_rmb();
-		if (seq == READ_ONCE(e->seq))
-			return true;
+		*hit = *e;
+		return true;
+	}
+	return false;
+}
+
+static bool cuw_probe_range(const struct cuw_pcpu_cache *cache,
+			    const struct cuw_walk *walk, u64 ip,
+			    struct cuw_rule_cache_entry *hit)
+{
+	const struct cuw_range_set *rset;
+	u32 mm_id = walk->mm_id;
+	int w;
+
+	if (unlikely(!mm_id || walk->table_gen > U32_MAX))
+		return false;
+	rset = &cache->ranges[cuw_range_set_idx(ip >> CUW_RANGE_BLOCK_SHIFT)];
+	for (w = 0; w < 2; w++) {
+		const struct cuw_range_entry *re = &rset->way[w];
+
+		if (re->mm_id != mm_id || re->tbl_gen != (u32)walk->table_gen)
+			continue;
+		if (ip < re->start || ip - re->start >= re->len)
+			continue;
+		hit->mm_id = mm_id;
+		hit->mm_gen = re->tbl_gen;
+		hit->ip = ip;
+		hit->jit_gen = 0;
+		hit->flags = re->flags;
+		hit->cfa = re->cfa;
+		hit->ra = re->ra;
+		hit->fp = re->fp;
+		return true;
 	}
 	return false;
 }
@@ -574,14 +656,18 @@ static bool cuw_jit_matches(u64 addr, u64 expected)
 }
 
 static enum cuw_rule_result cuw_cache_lookup(struct cuw_mm *state,
-					     struct cuw_rule_cache_set *cache,
 					     const struct cuw_walk *walk, u64 ip,
 					     struct cuw_rule *rule, u32 *used)
 {
 	struct cuw_rule_cache_entry hit;
+	bool found;
 	u16 fl;
 
-	if (!cuw_probe_way(cache, walk, ip, &hit))
+	preempt_disable();
+	found = cuw_probe_way(this_cpu_read(cuw_cpu_cache), walk, ip, &hit) ||
+		cuw_probe_range(this_cpu_read(cuw_cpu_cache), walk, ip, &hit);
+	preempt_enable();
+	if (!found)
 		return CUW_RULE_MISS;
 	fl = hit.flags;
 	if (fl & CUW_RC_JIT) {
@@ -616,17 +702,18 @@ static enum cuw_rule_result cuw_cache_lookup(struct cuw_mm *state,
 	return CUW_RULE_FOUND;
 }
 
-static void cuw_cache_store(struct cuw_rule_cache_set *cache, const struct cuw_walk *walk,
-			    u64 ip, const struct cuw_rule *rule, u16 fl, u64 jit_gen)
+static void cuw_cache_store(const struct cuw_walk *walk, u64 ip,
+			    const struct cuw_rule *rule, u16 fl, u64 jit_gen)
 {
-	struct cuw_rule_cache_set *set = &cache[cuw_cache_set_idx(ip)];
+	struct cuw_pcpu_cache *cache;
+	struct cuw_rule_cache_set *set;
 	struct cuw_rule_cache_entry *e;
 	u64 gen = cuw_expected_gen(fl, walk);
-	u32 seq;
+	u32 mm_id = walk->mm_id, idx;
 	int w;
 
-	/* Never alias an old entry when the registry outgrows its cache tag. */
-	if (gen > U32_MAX)
+	/* Never alias an old entry when mm_id or generation wraps. */
+	if (unlikely(!mm_id || gen > U32_MAX))
 		return;
 	if (rule) {
 		if (rule->cfa < S16_MIN || rule->cfa > S16_MAX ||
@@ -640,29 +727,86 @@ static void cuw_cache_store(struct cuw_rule_cache_set *cache, const struct cuw_w
 #endif
 		      (rule->signal ? CUW_RC_SIGNAL : 0);
 	}
-	/* Replacement hints only. The cmpxchg serializes competing writers. */
+	idx = cuw_cache_set_idx(ip);
+	preempt_disable();
+	cache = this_cpu_read(cuw_cpu_cache);
+	set = &cache->sets[idx];
 	for (w = 0; w < 2; w++) {
 		e = &set->way[w];
-		if (READ_ONCE(e->ip) == ip ||
-		    READ_ONCE(e->mm_gen) != cuw_expected_gen(READ_ONCE(e->flags), walk))
+		if ((e->ip == ip && e->mm_id == mm_id) || e->mm_id != mm_id ||
+		    e->mm_gen != cuw_expected_gen(e->flags, walk))
 			break;
 	}
-	if (w == 2)
-		e = &set->way[((READ_ONCE(set->way[0].seq) ^ READ_ONCE(set->way[1].seq)) >> 1) & 1];
-	seq = READ_ONCE(e->seq);
-	if ((seq & 1) || !try_cmpxchg(&e->seq, &seq, seq + 1))
-		return;
-	WRITE_ONCE(e->ip, ip);
-	WRITE_ONCE(e->mm_gen, (u32)gen);
-	WRITE_ONCE(e->jit_gen, jit_gen);
-	WRITE_ONCE(e->flags, fl);
-	if (rule) {
-		WRITE_ONCE(e->cfa, (s16)rule->cfa);
-		WRITE_ONCE(e->ra, (s16)rule->ra);
-		WRITE_ONCE(e->fp, (s16)rule->fp);
+	if (w == 2) {
+		w = cache->rr[idx] & 1;
+		cache->rr[idx] ^= 1;
+		e = &set->way[w];
 	}
-	/* Publish the payload before making the sequence even again. */
-	smp_store_release(&e->seq, seq + 2);
+	e->mm_id = mm_id;
+	e->mm_gen = (u32)gen;
+	e->ip = ip;
+	e->jit_gen = jit_gen;
+	e->flags = fl;
+	if (rule) {
+		e->cfa = (s16)rule->cfa;
+		e->ra = (s16)rule->ra;
+		e->fp = (s16)rule->fp;
+	}
+	preempt_enable();
+}
+
+static void cuw_range_store(const struct cuw_walk *walk, u64 start, u32 len,
+			    const struct cuw_rule *rule)
+{
+	struct cuw_pcpu_cache *cache;
+	u32 mm_id = walk->mm_id;
+	u64 blk, end_blk;
+	u16 fl;
+	int count = 0;
+
+	if (unlikely(!mm_id || walk->table_gen > U32_MAX || len < 8))
+		return;
+	if (rule->cfa < S16_MIN || rule->cfa > S16_MAX ||
+	    rule->ra < S16_MIN || rule->ra > S16_MAX ||
+	    rule->fp < S16_MIN || rule->fp > S16_MAX)
+		return;
+	fl = (rule->use_fp ? CUW_RC_USE_FP : 0) |
+	     (rule->has_fp ? CUW_RC_HAS_FP : 0) |
+#ifdef CONFIG_ARM64
+	     (rule->ra_in_reg ? CUW_RC_RA_IN_REG : 0) |
+#endif
+	     (rule->signal ? CUW_RC_SIGNAL : 0);
+	blk = start >> CUW_RANGE_BLOCK_SHIFT;
+	end_blk = (start + len - 1) >> CUW_RANGE_BLOCK_SHIFT;
+	preempt_disable();
+	cache = this_cpu_read(cuw_cpu_cache);
+	for (; blk <= end_blk && count < 4; blk++, count++) {
+		u32 idx = cuw_range_set_idx(blk);
+		struct cuw_range_set *rset = &cache->ranges[idx];
+		struct cuw_range_entry *re;
+		int w;
+
+		for (w = 0; w < 2; w++) {
+			re = &rset->way[w];
+			if ((re->start == start && re->mm_id == mm_id) ||
+			    re->mm_id != mm_id || re->tbl_gen != (u32)walk->table_gen)
+				break;
+		}
+		if (w == 2) {
+			w = cache->range_rr[idx] & 1;
+			cache->range_rr[idx] ^= 1;
+			re = &rset->way[w];
+		}
+		re->start = start;
+		re->len = len;
+		re->mm_id = mm_id;
+		re->tbl_gen = (u32)walk->table_gen;
+		re->flags = fl;
+		re->cfa = (s16)rule->cfa;
+		re->ra = (s16)rule->ra;
+		re->fp = (s16)rule->fp;
+	}
+	preempt_enable();
 }
 
 struct cuw_trace {
@@ -691,21 +835,25 @@ static bool cuw_append_interp(const struct cuw_interp_desc *d, const struct cuw_
  * A JIT writer may replace a method even between two steps of the same walk.
  */
 static enum cuw_rule_result cuw_native_rule(struct cuw_region *r, u64 ip,
-					    struct cuw_rule_cache_set *cache,
 					    const struct cuw_walk *walk, struct cuw_rule *rule)
 {
 	const struct cuw_jit_region_desc *j = &r->jit;
 	u64 gen;
 
 	if (r->kind == CUW_TABLE) {
-		enum cuw_rule_result result = cuw_table_rule(r, ip, rule);
+		u64 rstart;
+		u32 rlen;
+		enum cuw_rule_result result = cuw_table_rule(r, ip, rule, &rstart, &rlen);
 
-		if (result == CUW_RULE_FOUND)
-			cuw_cache_store(cache, walk, ip, rule, 0, 0);
-		else if (result == CUW_RULE_STOP)
-			cuw_cache_store(cache, walk, ip, NULL, CUW_RC_STOP, 0);
-		else if (result == CUW_RULE_NO_RULE)
-			cuw_cache_store(cache, walk, ip, NULL, CUW_RC_NO_RULE, 0);
+		if (result == CUW_RULE_FOUND) {
+			cuw_cache_store(walk, ip, rule, 0, 0);
+			if (rlen >= 8)
+				cuw_range_store(walk, rstart, rlen, rule);
+		} else if (result == CUW_RULE_STOP) {
+			cuw_cache_store(walk, ip, NULL, CUW_RC_STOP, 0);
+		} else if (result == CUW_RULE_NO_RULE) {
+			cuw_cache_store(walk, ip, NULL, CUW_RC_NO_RULE, 0);
+		}
 		return result;
 	}
 	if (j->meta_arena_size < sizeof(gen) || !IS_ALIGNED(j->meta_arena_addr, sizeof(gen)) ||
@@ -723,34 +871,38 @@ static enum cuw_rule_result cuw_native_rule(struct cuw_region *r, u64 ip,
 	if (!cuw_jit_matches(j->meta_arena_addr, gen))
 		return CUW_RULE_MISS;
 	if (r->jit_slot < CUW_MAX_JIT_SLOTS)
-		cuw_cache_store(cache, walk, ip, rule,
+		cuw_cache_store(walk, ip, rule,
 				CUW_RC_JIT | (r->jit_slot << CUW_RC_JIT_SLOT_SHIFT), gen);
 	return CUW_RULE_FOUND;
 }
 
 #ifdef CONFIG_X86_64
 /*
- * Batch one stack window and at most one JIT generation. Validate it on
- * both sides of the faultable reads, without nesting user access windows.
+ * Batch one stack window and at most one JIT generation using the per-CPU
+ * rule cache under preempt_disable() + pagefault_disable(). Any fault drops
+ * cleanly to the sleepable cuw_step() slow path.
  */
-static bool cuw_fast_walk_x86(struct cuw_mm *state, struct cuw_rule_cache_set *cache,
-			      const struct cuw_walk *walk, u32 flags,
-			      struct cuw_frame *f, struct cuw_trace *trace)
+static bool cuw_fast_walk_x86(struct cuw_mm *state, const struct cuw_walk *walk,
+			      u32 flags, struct cuw_frame *f, struct cuw_trace *trace)
 {
 	struct cuw_rule_cache_entry hit;
 	struct cuw_frame initial = *f;
+	const struct cuw_pcpu_cache *cache;
 	u32 nr = trace->nr, used = trace->used;
 	u64 win_start = f->sp, win_end;
 	u64 lookup_ip = f->is_ret ? f->ip - 1 : f->ip;
 	u64 jit_addr = 0, jit_gen = 0;
 	u32 slot = CUW_MAX_JIT_SLOTS;
-	bool stopped = false;
+	bool found, stopped = false;
 
 	if (!win_start || win_start >= TASK_SIZE || trace->nr >= trace->max_entries)
 		return false;
 	if (unlikely(f->ip >= walk->sw_min && f->ip < walk->sw_max))
 		return false;
-	if (!cuw_probe_way(cache, walk, lookup_ip, &hit))
+	preempt_disable();
+	found = cuw_probe_way(this_cpu_read(cuw_cpu_cache), walk, lookup_ip, &hit);
+	preempt_enable();
+	if (!found)
 		return false;
 	if (hit.flags & CUW_RC_JIT) {
 		slot = cuw_hit_slot(hit.flags);
@@ -760,9 +912,15 @@ static bool cuw_fast_walk_x86(struct cuw_mm *state, struct cuw_rule_cache_set *c
 			return false;
 	}
 	win_end = win_start + min_t(u64, SZ_64K, TASK_SIZE - win_start);
+	preempt_disable();
+	pagefault_disable();
+	cache = this_cpu_read(cuw_cpu_cache);
 	if (!user_read_access_begin((const void __user *)(unsigned long)win_start,
-				    win_end - win_start))
+				    win_end - win_start)) {
+		pagefault_enable();
+		preempt_enable();
 		return false;
+	}
 
 	for (;;) {
 		u64 base, cfa, ra_addr, fp_addr, next_ip, next_fp;
@@ -822,6 +980,8 @@ static bool cuw_fast_walk_x86(struct cuw_mm *state, struct cuw_rule_cache_set *c
 	}
 efault:
 	user_read_access_end();
+	pagefault_enable();
+	preempt_enable();
 	if ((jit_addr && !cuw_jit_matches(jit_addr, jit_gen)) || cuw_mm_gen(state) != walk->gen) {
 		*f = initial;
 		trace->nr = nr;
@@ -838,7 +998,6 @@ static u32 cuw_step(struct cuw_mm *state, struct cuw_frame *f, u32 flags,
 	static const struct cuw_rule fp_rule = {
 		.use_fp = true, .has_fp = true, .cfa = 16, .ra = -8, .fp = -16,
 	};
-	struct cuw_rule_cache_set *cache;
 	enum cuw_rule_result result;
 	struct cuw_region *r;
 	struct cuw_rule rule;
@@ -866,8 +1025,7 @@ static u32 cuw_step(struct cuw_mm *state, struct cuw_frame *f, u32 flags,
 				return CUW_USED_STACK_SWITCH;
 		}
 	}
-	cache = cuw_mm_cache(state);
-	result = cuw_cache_lookup(state, cache, walk, lookup_ip, &rule, &used);
+	result = cuw_cache_lookup(state, walk, lookup_ip, &rule, &used);
 	if (likely(result == CUW_RULE_FOUND)) {
 		if (likely(cuw_apply(f, &rule)))
 			return used;
@@ -877,15 +1035,15 @@ static u32 cuw_step(struct cuw_mm *state, struct cuw_frame *f, u32 flags,
 		return 0;
 	if (result == CUW_RULE_NO_RULE)
 		goto fallback;
-	r = cuw_lookup_native(state, lookup_ip, &walk->jit, &walk->table);
+	r = cuw_lookup_native(state, lookup_ip, &walk->jit, walk->tables);
 	if (r) {
-		result = cuw_native_rule(r, lookup_ip, cache, walk, &rule);
+		result = cuw_native_rule(r, lookup_ip, walk, &rule);
 		if (result == CUW_RULE_STOP)
 			return 0;
 		if (result == CUW_RULE_FOUND && cuw_apply(f, &rule))
 			return r->kind == CUW_JIT ? CUW_USED_JIT_NIBBLEMAP : CUW_USED_TABLE;
 	} else {
-		cuw_cache_store(cache, walk, lookup_ip, NULL, CUW_RC_NO_RULE, 0);
+		cuw_cache_store(walk, lookup_ip, NULL, CUW_RC_NO_RULE, 0);
 	}
 fallback:
 	if (!(flags & CUW_NO_FP) && cuw_apply(f, &fp_rule))
@@ -968,8 +1126,8 @@ int cuw_unwind_current(u64 *entries, u32 max_entries, u32 flags, u32 *used_mask)
 			cuw_walk_refresh(state, &walk);
 #ifdef CONFIG_X86_64
 		if (state && !remaining) {
-			if (cuw_fast_walk_x86(state, cuw_mm_cache(state), &walk, flags,
-					      &frame, &trace) || trace.nr == trace.max_entries)
+			if (cuw_fast_walk_x86(state, &walk, flags, &frame, &trace) ||
+			    trace.nr == trace.max_entries)
 				break;
 			if (unlikely(walk.gen != cuw_mm_gen(state)))
 				cuw_walk_refresh(state, &walk);
@@ -985,8 +1143,10 @@ int cuw_unwind_current(u64 *entries, u32 max_entries, u32 flags, u32 *used_mask)
 out:
 	if (walk.jit)
 		cuw_region_put(walk.jit);
-	if (walk.table)
-		cuw_region_put(walk.table);
+	if (walk.tables[0])
+		cuw_region_put(walk.tables[0]);
+	if (walk.tables[1])
+		cuw_region_put(walk.tables[1]);
 	if (used_mask)
 		*used_mask = trace.used;
 	return trace.nr;

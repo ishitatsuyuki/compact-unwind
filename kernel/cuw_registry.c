@@ -17,7 +17,6 @@ struct cuw_mm {
 	struct rw_semaphore lock;
 	struct rb_root ranges[CUW_NR_KINDS];
 	struct xarray ids;
-	struct cuw_rule_cache_set *cache;
 	u64 gen;
 	u64 table_gen;
 	u64 switch_min;
@@ -25,6 +24,7 @@ struct cuw_mm {
 	u64 jit_min;
 	u64 jit_max;
 	u64 jit_addrs[CUW_MAX_JIT_SLOTS];
+	u32 mm_id;
 	u32 next_id;
 	u32 count;
 	u32 kind_count[CUW_NR_KINDS];
@@ -32,6 +32,7 @@ struct cuw_mm {
 
 static DEFINE_XARRAY(cuw_mms);
 static DEFINE_MUTEX(cuw_release_lock);
+static atomic64_t cuw_next_mm_id = ATOMIC64_INIT(0);
 
 /* Entry programs need no IP range. XA_MARK_0 is reserved for free IDs. */
 #define CUW_ENTRY_MARK XA_MARK_1
@@ -59,14 +60,17 @@ void cuw_walk_refresh(struct cuw_mm *state, struct cuw_walk *walk)
 {
 	if (walk->jit)
 		cuw_region_put(walk->jit);
-	if (walk->table)
-		cuw_region_put(walk->table);
+	if (walk->tables[0])
+		cuw_region_put(walk->tables[0]);
+	if (walk->tables[1])
+		cuw_region_put(walk->tables[1]);
 	guard(rwsem_read)(&state->lock);
 	*walk = (struct cuw_walk) {
 		.gen = state->gen,
 		.table_gen = state->table_gen,
 		.sw_min = state->switch_min,
 		.sw_max = state->switch_max,
+		.mm_id = state->mm_id,
 	};
 }
 
@@ -87,11 +91,6 @@ static void cuw_update_bounds(struct cuw_mm *state, enum cuw_kind kind)
 		WRITE_ONCE(state->jit_min, lo);
 		WRITE_ONCE(state->jit_max, hi);
 	}
-}
-
-struct cuw_rule_cache_set *cuw_mm_cache(struct cuw_mm *state)
-{
-	return state->cache;
 }
 
 u64 cuw_mm_jit_addr(struct cuw_mm *state, u32 slot)
@@ -167,15 +166,30 @@ static struct cuw_region *cuw_lookup_cached(struct cuw_mm *state, enum cuw_kind 
 
 struct cuw_region *cuw_lookup_native(struct cuw_mm *state, u64 ip,
 				     struct cuw_region **cached_jit,
-				     struct cuw_region **cached_tbl)
+				     struct cuw_region *cached_tbl[2])
 {
-	struct cuw_region *jit = NULL;
+	struct cuw_region *r;
 
 	if (READ_ONCE(state->kind_count[CUW_JIT]) &&
-	    ip >= READ_ONCE(state->jit_min) && ip < READ_ONCE(state->jit_max))
-		jit = cuw_lookup_cached(state, CUW_JIT, ip, cached_jit);
-
-	return jit ?: cuw_lookup_cached(state, CUW_TABLE, ip, cached_tbl);
+	    ip >= READ_ONCE(state->jit_min) && ip < READ_ONCE(state->jit_max)) {
+		r = cuw_lookup_cached(state, CUW_JIT, ip, cached_jit);
+		if (r)
+			return r;
+	}
+	if (cached_tbl[0] && ip >= cached_tbl[0]->start && ip < cached_tbl[0]->end)
+		return cached_tbl[0];
+	if (cached_tbl[1] && ip >= cached_tbl[1]->start && ip < cached_tbl[1]->end) {
+		swap(cached_tbl[0], cached_tbl[1]);
+		return cached_tbl[0];
+	}
+	r = cuw_lookup(state, CUW_TABLE, ip);
+	if (r) {
+		if (cached_tbl[1])
+			cuw_region_put(cached_tbl[1]);
+		cached_tbl[1] = cached_tbl[0];
+		cached_tbl[0] = r;
+	}
+	return r;
 }
 
 void cuw_region_put(struct cuw_region *r)
@@ -321,16 +335,14 @@ static void cuw_clear(struct cuw_mm *state)
 static struct mmu_notifier *cuw_alloc_notifier(struct mm_struct *mm)
 {
 	struct cuw_mm *state = kzalloc_obj(*state, GFP_KERNEL_ACCOUNT);
+	s64 id;
 
 	if (!state)
 		return ERR_PTR(-ENOMEM);
-	state->cache = kvcalloc(CUW_CACHE_SETS, sizeof(*state->cache), GFP_KERNEL_ACCOUNT);
-	if (!state->cache) {
-		kfree(state);
-		return ERR_PTR(-ENOMEM);
-	}
 	init_rwsem(&state->lock);
 	xa_init_flags(&state->ids, XA_FLAGS_ALLOC1);
+	id = atomic64_inc_return(&cuw_next_mm_id);
+	state->mm_id = id <= U32_MAX ? (u32)id : 0;
 	state->next_id = 1;
 	state->gen = 1;
 	state->table_gen = 1;
@@ -343,7 +355,6 @@ static void cuw_free_notifier(struct mmu_notifier *mn)
 {
 	struct cuw_mm *state = container_of(mn, struct cuw_mm, notifier);
 
-	kvfree(state->cache);
 	kfree(state);
 }
 

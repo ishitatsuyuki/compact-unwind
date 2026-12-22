@@ -94,12 +94,19 @@ static int __init cuw_init(void)
 {
 	int ret;
 
+	ret = cuw_unwind_cache_init();
+	if (ret)
+		return ret;
 	ret = cuw_register_kfuncs();
-	if (ret)
+	if (ret) {
+		cuw_unwind_cache_exit();
 		return ret;
+	}
 	ret = misc_register(&cuw_device);
-	if (ret)
+	if (ret) {
+		cuw_unwind_cache_exit();
 		return ret;
+	}
 	if (hook_unwind_user) {
 		ret = cuw_hook_init();
 		if (ret)
@@ -113,6 +120,7 @@ static void __exit cuw_exit(void)
 	cuw_hook_exit();
 	misc_deregister(&cuw_device);
 	cuw_registry_exit();
+	cuw_unwind_cache_exit();
 }
 
 module_init(cuw_init);
