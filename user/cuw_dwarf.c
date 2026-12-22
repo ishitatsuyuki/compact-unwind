@@ -95,9 +95,11 @@ static int row(struct frame *f, const struct state *s, uint32_t pc)
 		.ra = s->ra, .has_fp = s->fp_kind == SAVED, .fp = s->fp
 	};
 
-	if ((s->reg != 6 && s->reg != 7) || s->ra_kind != SAVED ||
-	    s->fp_kind == UNKNOWN || r.cfa != s->cfa || r.ra != s->ra ||
-	    (r.has_fp && r.fp != s->fp))
+	if (s->ra_kind == UNSET)
+		r = (struct cuw_row){ .pc = pc, .reg = CUW_ROW_STOP };
+	else if ((s->reg != 6 && s->reg != 7) || s->ra_kind == UNKNOWN ||
+		 s->fp_kind == UNKNOWN || r.cfa != s->cfa || r.ra != s->ra ||
+		 (r.has_fp && r.fp != s->fp))
 		r.reg = CUW_CFA_REG_INVALID;
 	if (f->nr) {
 		struct cuw_row *prev = &f->rows[f->nr - 1];
@@ -122,7 +124,7 @@ static int row(struct frame *f, const struct state *s, uint32_t pc)
 }
 
 /* DW_OP_breg6/7 or DW_OP_bregx, optionally followed by plus_uconst.
- * Dereferences and PC-dependent expressions cannot be encoded by CUW1.
+ * Dereferences and PC-dependent expressions cannot be encoded by CUW2.
  */
 static void expression(struct state *s, struct cursor x)
 {
@@ -220,7 +222,7 @@ static int run(struct frame *f, struct cie *ci, struct cursor c,
 				s.fp_kind = op == 8 || (op == 9 && value == 6) ?
 					    UNSET : UNKNOWN;
 			if (reg == 16)
-				s.ra_kind = UNKNOWN;
+				s.ra_kind = op == 7 ? UNSET : UNKNOWN;
 			break;
 		case 10:
 			if (depth == 32)

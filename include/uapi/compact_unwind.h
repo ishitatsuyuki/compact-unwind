@@ -27,13 +27,14 @@ typedef int64_t  __s64;
 #define CUW_DEVICE_NAME         "compact_unwind"
 #define CUW_DEVICE_PATH         "/dev/compact_unwind"
 
-#define CUW_TABLE_MAGIC         0x31575543U /* "CUW1" */
-#define CUW_TABLE_VERSION       1U
+#define CUW_TABLE_MAGIC         0x32575543U /* "CUW2" */
+#define CUW_TABLE_VERSION       2U
 
 #define CUW_ARCH_X86_64         1U
 #define CUW_ARCH_ARM64          2U
 
-#define CUW_CDE_NONE            0xFFFFU /* Gap / no unwind info */
+#define CUW_CDE_STOP            0xFFFEU /* outermost frame, no FP fallback */
+#define CUW_CDE_NONE            0xFFFFU /* gap, allow FP fallback */
 
 /* CDE fre_type: width of per-FRE address offset relative to chunk start */
 #define CUW_FRE_ADDR_U8         0U
@@ -79,8 +80,9 @@ static inline __u8 cuw_make_rule(__u8 cfa_reg, __u8 has_ra, __u8 has_fp,
 }
 
 /*
- * CUW1 Binary Table Header
+ * CUW2 Binary Table Header
  * Followed by:
+ *   - __u32                 page_dir[nr_pages + 1]    (at page_dir_off)
  *   - struct cuw_addr_chunk addr_chunks[nr_addr_chunks] (at addr_chunks_off)
  *   - struct cuw_cde        cdes[nr_cdes]               (at cdes_off)
  *   - __u8                  fre_data[fre_data_size]     (at fre_data_off)
@@ -89,7 +91,7 @@ struct cuw_table_hdr {
 	__u32 magic;
 	__u16 version;
 	__u16 arch;
-	__u32 reserved0;
+	__u32 code_end; /* exclusive end offset relative to code_base */
 	__u32 total_size;
 	__u32 nr_addr_chunks;
 	__u32 addr_chunks_off;
@@ -97,20 +99,14 @@ struct cuw_table_hdr {
 	__u32 cdes_off;
 	__u32 fre_data_size;
 	__u32 fre_data_off;
-	__u32 reserved[2];
+	__u32 nr_pages; /* number of 64 KiB pages covering [0, code_end) */
+	__u32 page_dir_off; /* byte offset of first chunk index per page */
 };
 
-/*
- * Level 1: Address-to-Chunk entry (8 bytes, sorted ascending by start_off).
- * The last entry is a sentinel with cde_idx = CUW_CDE_NONE marking code end.
- * cfa_delta is an optional additive CFA offset in 8-byte words applied to
- * SP-relative FREs, allowing body chunks with identical register saves but
- * different stack frame sizes to share a single CDE.
- */
+/* Sorted by code offset. The directory supplies the high 16 bits. */
 struct cuw_addr_chunk {
-	__u32 start_off;
-	__u16 cde_idx;
-	__u16 cfa_delta;
+	__u16 start_low; /* byte offset within the 64 KiB page */
+	__u16 cde_idx;   /* CDE index, CUW_CDE_STOP or CUW_CDE_NONE */
 };
 
 /*
@@ -285,10 +281,10 @@ struct cuw_interp_desc {
  */
 
 struct cuw_reg_table_req {
-	__u64 code_base;       /* runtime VA base that chunk start_off is relative to */
+	__u64 code_base;       /* runtime VA corresponding to code offset zero */
 	__u64 code_size;       /* VA span of executable mapping */
-	__u64 table_addr;      /* user VA of CUW1 table blob */
-	__u32 table_size;      /* byte size of CUW1 table blob */
+	__u64 table_addr;      /* user VA of CUW2 table blob */
+	__u32 table_size;      /* byte size of CUW2 table blob */
 	__u32 id;              /* out: assigned table id */
 };
 

@@ -310,8 +310,10 @@ static int cuw_validate_hdr(const struct cuw_table_hdr *h, u32 size)
 {
 	if (h->magic != CUW_TABLE_MAGIC || h->version != CUW_TABLE_VERSION ||
 	    h->arch != CUW_NATIVE_ARCH || h->total_size != size ||
-	    h->nr_addr_chunks < 2 || h->nr_cdes > CUW_CDE_NONE ||
-	    h->addr_chunks_off < sizeof(*h) ||
+	    !h->code_end || h->nr_pages != ((h->code_end - 1) >> 16) + 1 ||
+	    !h->nr_addr_chunks || h->nr_cdes > CUW_CDE_STOP ||
+	    h->page_dir_off < sizeof(*h) || !IS_ALIGNED(h->page_dir_off, sizeof(u32)) ||
+	    h->page_dir_off + (h->nr_pages + 1ULL) * sizeof(u32) > h->addr_chunks_off ||
 	    !IS_ALIGNED(h->addr_chunks_off, __alignof__(struct cuw_addr_chunk)) ||
 	    !IS_ALIGNED(h->cdes_off, __alignof__(struct cuw_cde)) ||
 	    h->addr_chunks_off + (u64)h->nr_addr_chunks * sizeof(struct cuw_addr_chunk) >
@@ -325,8 +327,8 @@ static int cuw_validate_hdr(const struct cuw_table_hdr *h, u32 size)
 static int cuw_prepare_table(struct cuw_region *r, const struct cuw_reg_table_req *req)
 {
 	u32 size = req->table_size;
-	struct cuw_addr_chunk last;
-	u64 last_off;
+	const u32 __user *dir;
+	u32 first, last;
 	int ret;
 
 	if (!cuw_user_span(req->code_base, req->code_size) ||
@@ -338,12 +340,13 @@ static int cuw_prepare_table(struct cuw_region *r, const struct cuw_reg_table_re
 	ret = cuw_validate_hdr(&r->hdr, size);
 	if (ret)
 		return ret;
-	last_off = r->hdr.addr_chunks_off +
-		   (u64)(r->hdr.nr_addr_chunks - 1) * sizeof(last);
-	if (copy_from_user(&last, u64_to_user_ptr(req->table_addr + last_off),
-			   sizeof(last)))
+	if (r->hdr.code_end > req->code_size)
+		return -EINVAL;
+	dir = u64_to_user_ptr(req->table_addr + r->hdr.page_dir_off);
+	if (copy_from_user(&first, dir, sizeof(first)) ||
+	    copy_from_user(&last, dir + r->hdr.nr_pages, sizeof(last)))
 		return -EFAULT;
-	if (last.cde_idx != CUW_CDE_NONE || last.start_off > req->code_size)
+	if (first || last != r->hdr.nr_addr_chunks)
 		return -EINVAL;
 	r->start = req->code_base;
 	r->end = r->start + req->code_size;

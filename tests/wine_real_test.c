@@ -2,7 +2,7 @@
 /*
  * Real Windows x64 PE executable compiled with x86_64-w64-mingw32-gcc
  * (-O2 -fomit-frame-pointer) to test real Wine 9.0 PE<->Unix stack switching,
- * Wine loader hooking (NtMapViewOfSection), and PE .pdata/.xdata -> CUW1 unwinding.
+ * Wine loader hooking (NtMapViewOfSection), and PE .pdata/.xdata -> CUW2 unwinding.
  */
 #include <windows.h>
 #include <stdio.h>

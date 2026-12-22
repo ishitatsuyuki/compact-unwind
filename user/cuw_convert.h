@@ -14,9 +14,10 @@ struct cuw_conversion {
 	void *(*alloc)(void *opaque, size_t size);
 	void *opaque;
 	struct cuw_table_hdr *table;
-	uint64_t image_base; /* preferred address corresponding to start_off 0 */
+	uint64_t image_base; /* preferred address of code offset zero */
 	size_t source_bytes;
-	uint32_t functions, skipped, chunks;
+	uint32_t functions, skipped;
+	uint32_t chunks; /* CDE references, excluding gaps and stops */
 };
 
 int cuw_dwarf(struct cuw_conversion *out, const void *image, size_t size);

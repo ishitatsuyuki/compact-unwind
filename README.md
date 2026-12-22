@@ -5,8 +5,8 @@ of Linux's deferred user-space unwinding infrastructure (`CONFIG_UNWIND_USER=y`)
 
 ## Features
 
-- **Compact Unwind Format (`CUW1`)**: Two-level deduplicated CFI-chunk format
-  inspired by `compact-frame`, with user/file-backed zero-copy tables cached by
+- **Compact Unwind Format (`CUW2`)**: 64 KiB page index and 4-byte chunks
+  with deduplicated frame rules and user/file-backed tables cached by
   converter revision and ELF GNU Build-ID or file content hash using atomic renames.
 - **DWARF & PE Conversion**: Pure-C ELF64 `.eh_frame` and PE64 `.pdata`/`.xdata`
   converters with prologue/body/epilogue chunking and CDE deduplication.

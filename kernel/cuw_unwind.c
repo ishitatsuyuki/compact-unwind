@@ -26,7 +26,7 @@ struct cuw_rule {
 #endif
 };
 
-/* User-space stream (file-backed CUW1 table or native user JIT metadata). */
+/* User-space stream (file-backed CUW2 table or native user JIT metadata). */
 struct cuw_stream {
 	const u8 __user *user;
 	u64 left;
@@ -60,7 +60,7 @@ static bool cuw_offset(struct cuw_stream *s, u32 type, s64 *off)
 }
 
 static bool cuw_fres(struct cuw_stream *s, u16 nr, u8 type, u8 flags,
-		     u64 pc, u16 delta, struct cuw_rule *rule)
+		     u64 pc, struct cuw_rule *rule)
 {
 	u32 i, prev = 0;
 
@@ -92,8 +92,6 @@ static bool cuw_fres(struct cuw_stream *s, u16 nr, u8 type, u8 flags,
 		    ((bits & CUW_RULE_HAS_RA_OFF) && !cuw_offset(s, size, &rule->ra)) ||
 		    (rule->has_fp && !cuw_offset(s, size, &rule->fp)))
 			return false;
-		if (!rule->use_fp)
-			rule->cfa += delta * 8;
 	}
 	return i != 0;
 }
@@ -106,47 +104,72 @@ static bool cuw_read_chunk(const struct cuw_region *r, u32 idx, struct cuw_addr_
 			       sizeof(*out));
 }
 
-static bool cuw_table_rule(const struct cuw_region *r, u64 ip, struct cuw_rule *rule)
+enum cuw_rule_result {
+	CUW_RULE_MISS,
+	CUW_RULE_FOUND,
+	CUW_RULE_STOP,
+};
+
+static enum cuw_rule_result cuw_table_rule(const struct cuw_region *r, u64 ip,
+					   struct cuw_rule *rule)
 {
 	const struct cuw_table_hdr *h = &r->hdr;
-	struct cuw_addr_chunk first, last, cur, midc;
-	struct cuw_cde c;
-	u32 lo = 0, hi = h->nr_addr_chunks - 1;
-	u64 off = ip - r->start;
+	struct cuw_addr_chunk cur, midc;
+	u64 off = ip - r->start, chunk_start;
+	u32 page = off >> 16, bounds[2], lo, hi;
+	u16 off_low = off & 0xffff;
 	struct cuw_stream stream;
+	struct cuw_cde c;
 
-	if (!cuw_read_chunk(r, 0, &first) || !cuw_read_chunk(r, hi, &last))
-		return false;
-	if (off < first.start_off || off >= last.start_off)
-		return false;
-	cur = first;
-	while (hi - lo > 1) {
-		u32 mid = lo + (hi - lo) / 2;
+	if (off >= h->code_end || page >= h->nr_pages)
+		return CUW_RULE_MISS;
+	if (copy_from_user(bounds, u64_to_user_ptr(r->user_addr + h->page_dir_off +
+						   page * sizeof(u32)), sizeof(bounds)))
+		return CUW_RULE_MISS;
+	lo = bounds[0];
+	hi = bounds[1];
+	if (lo > hi || hi > h->nr_addr_chunks)
+		return CUW_RULE_MISS;
+	if (lo < hi && !cuw_read_chunk(r, lo, &cur))
+		return CUW_RULE_MISS;
+	if (lo == hi || off_low < cur.start_low) {
+		/* Only a multi-FRE chunk from the previous page can straddle. */
+		if (!lo || !page || !cuw_read_chunk(r, lo - 1, &cur))
+			return CUW_RULE_MISS;
+		chunk_start = ((u64)(page - 1) << 16) | cur.start_low;
+	} else {
+		while (hi - lo > 1) {
+			u32 mid = lo + (hi - lo) / 2;
 
-		if (!cuw_read_chunk(r, mid, &midc))
-			return false;
-		if (midc.start_off <= off) {
-			lo = mid;
-			cur = midc;
-		} else {
-			hi = mid;
+			if (!cuw_read_chunk(r, mid, &midc))
+				return CUW_RULE_MISS;
+			if (midc.start_low <= off_low) {
+				lo = mid;
+				cur = midc;
+			} else {
+				hi = mid;
+			}
 		}
+		chunk_start = ((u64)page << 16) | cur.start_low;
 	}
+	if (cur.cde_idx == CUW_CDE_STOP)
+		return CUW_RULE_STOP;
 	if (cur.cde_idx == CUW_CDE_NONE || cur.cde_idx >= h->nr_cdes)
-		return false;
+		return CUW_RULE_MISS;
 	if (copy_from_user(&c,
 			   u64_to_user_ptr(r->user_addr + h->cdes_off +
 					   (u64)cur.cde_idx * sizeof(c)),
 			   sizeof(c)))
-		return false;
+		return CUW_RULE_MISS;
 	if (c.fre_off >= h->fre_data_size)
-		return false;
+		return CUW_RULE_MISS;
 	stream = (struct cuw_stream) {
 		.user = u64_to_user_ptr(r->user_addr + h->fre_data_off + c.fre_off),
 		.left = h->fre_data_size - c.fre_off,
 	};
-	return cuw_fres(&stream, c.nr_fres, c.fre_type, c.flags,
-			off - cur.start_off, cur.cfa_delta, rule);
+	if (!cuw_fres(&stream, c.nr_fres, c.fre_type, c.flags, off - chunk_start, rule))
+		return CUW_RULE_MISS;
+	return CUW_RULE_FOUND;
 }
 
 static bool cuw_user_word(u64 addr, u64 *word)
@@ -239,7 +262,7 @@ static bool cuw_jit_rule(const struct cuw_jit_region_desc *j, u64 ip, struct cuw
 		.left = left - sizeof(meta),
 	};
 	return cuw_fres(&stream, meta.nr_fres, meta.fre_type, meta.flags,
-			off - start, 0, rule);
+			off - start, rule);
 }
 
 static bool cuw_advance(struct cuw_frame *f, u64 ip, u64 sp, u64 fp, bool exact_ip)
@@ -382,36 +405,40 @@ static bool cuw_append_interp(const struct cuw_interp_desc *d, const struct cuw_
 /* Cache by the adjusted lookup PC and the region selected for this frame.
  * A JIT writer may replace a method even between two steps of the same walk.
  */
-static bool cuw_native_rule(struct cuw_region *r, u64 ip, struct cuw_rule_cache_entry *cache,
-			    struct cuw_rule *rule)
+static enum cuw_rule_result cuw_native_rule(struct cuw_region *r, u64 ip,
+					    struct cuw_rule_cache_entry *cache,
+					    struct cuw_rule *rule)
 {
 	bool jit = r->kind == CUW_JIT;
 	u64 gen = 0, after;
-	bool found;
+	enum cuw_rule_result result;
 
 	if (jit) {
 		if (r->jit.meta_arena_size < sizeof(gen) ||
 		    !IS_ALIGNED(r->jit.meta_arena_addr, sizeof(gen)) ||
 		    !cuw_user_word(r->jit.meta_arena_addr, &gen))
-			return cuw_jit_rule(&r->jit, ip, rule);
+			return cuw_jit_rule(&r->jit, ip, rule) ? CUW_RULE_FOUND : CUW_RULE_MISS;
 		if (gen & CUW_JIT_UPDATING)
-			return false;
+			return CUW_RULE_MISS;
 		/* Observe the metadata published with this generation. */
 		smp_rmb();
 	}
 	if (cuw_cache_lookup(cache, r->id, gen, ip, rule))
-		return true;
-	found = jit ? cuw_jit_rule(&r->jit, ip, rule) : cuw_table_rule(r, ip, rule);
-	if (!found)
-		return false;
-	if (jit) {
+		return CUW_RULE_FOUND;
+	if (!jit) {
+		result = cuw_table_rule(r, ip, rule);
+		if (result != CUW_RULE_FOUND)
+			return result;
+	} else {
+		if (!cuw_jit_rule(&r->jit, ip, rule))
+			return CUW_RULE_MISS;
 		/* Reject a decode spanning a concurrent metadata update. */
 		smp_rmb();
 		if (!cuw_user_word(r->jit.meta_arena_addr, &after) || after != gen)
-			return false;
+			return CUW_RULE_MISS;
 	}
 	cuw_cache_store(cache, r->id, gen, ip, rule);
-	return true;
+	return CUW_RULE_FOUND;
 }
 
 static u32 cuw_step(struct cuw_mm *state, struct cuw_frame *f, u32 flags,
@@ -445,8 +472,15 @@ static u32 cuw_step(struct cuw_mm *state, struct cuw_frame *f, u32 flags,
 			return CUW_USED_STACK_SWITCH;
 	}
 	r = cuw_lookup_native(state, lookup_ip, cached_jit, cached_tbl);
-	if (r && cuw_native_rule(r, lookup_ip, cuw_mm_cache(state), &rule) && cuw_apply(f, &rule))
-		return r->kind == CUW_JIT ? CUW_USED_JIT_NIBBLEMAP : CUW_USED_TABLE;
+	if (r) {
+		enum cuw_rule_result result;
+
+		result = cuw_native_rule(r, lookup_ip, cuw_mm_cache(state), &rule);
+		if (result == CUW_RULE_STOP)
+			return 0;
+		if (result == CUW_RULE_FOUND && cuw_apply(f, &rule))
+			return r->kind == CUW_JIT ? CUW_USED_JIT_NIBBLEMAP : CUW_USED_TABLE;
+	}
 fallback:
 	if (!(flags & CUW_NO_FP) && cuw_apply(f, &fp_rule))
 		return CUW_USED_FP_FALLBACK;

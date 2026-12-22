@@ -40,6 +40,9 @@ struct cuw_region;
 __attribute__((visibility("hidden")))
 void cuw_sync_jit(struct cuw_region *live, const struct cuw_region *next);
 
+/* Internal cuw_row.reg marker, never written to an FRE. */
+#define CUW_ROW_STOP 2U
+
 struct builder {
 	struct cuw_conversion *out;
 	struct span *spans;
@@ -53,5 +56,5 @@ int cuw_function(struct builder *b, struct cuw_row *r, unsigned int n,
 		 uint32_t end, uint8_t flags);
 int cuw_finish(struct builder *b);
 int cuw_encode(uint8_t *dest, const struct cuw_row *rows, unsigned int nr,
-	       uint8_t type, uint16_t delta);
+	       uint8_t type);
 #endif

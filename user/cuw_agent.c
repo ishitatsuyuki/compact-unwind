@@ -364,7 +364,7 @@ static void make_cache_path(char *out, size_t cap, int pe, const struct elf_imag
 	uint64_t hash = 14695981039346656037ULL;
 	int bid_len;
 
-	pos = append_str(out, cap, pos, "/tmp/cuw-cache/v2-");
+	pos = append_str(out, cap, pos, "/tmp/cuw-cache/v3-");
 	if (!pe && elf) {
 		bid_len = elf_build_id(elf, bid, sizeof(bid));
 		if (bid_len > 0) {
@@ -375,7 +375,7 @@ static void make_cache_path(char *out, size_t cap, int pe, const struct elf_imag
 				out[pos++] = hex_digit(bid[i] & 0xf);
 			}
 			out[pos] = 0;
-			append_str(out, cap, pos, ".cuw1");
+			append_str(out, cap, pos, ".cuw2");
 			return;
 		}
 	}
@@ -383,7 +383,7 @@ static void make_cache_path(char *out, size_t cap, int pe, const struct elf_imag
 		hash = (hash ^ file[i]) * 1099511628211ULL;
 	pos = append_str(out, cap, pos, pe ? "pe-" : "file-");
 	pos = append_hex_u64(out, cap, pos, hash);
-	append_str(out, cap, pos, ".cuw1");
+	append_str(out, cap, pos, ".cuw2");
 }
 
 static uint8_t *cache_store_and_map(const char *cache_path, const void *table, size_t size,
@@ -400,7 +400,7 @@ static uint8_t *cache_store_and_map(const char *cache_path, const void *table, s
 	pos = append_hex_u64(tmp_path, sizeof(tmp_path), pos, (uint64_t)pid);
 	pos = append_str(tmp_path, sizeof(tmp_path), pos, "-");
 	pos = append_hex_u64(tmp_path, sizeof(tmp_path), pos, seq);
-	append_str(tmp_path, sizeof(tmp_path), pos, ".cuw1");
+	append_str(tmp_path, sizeof(tmp_path), pos, ".cuw2");
 
 	/* O_WRONLY | O_CREAT | O_EXCL = 0x1 | 0x40 | 0x80 = 0xc1 */
 	fd = raw_open_mode(tmp_path, 0xc1, 0644);
@@ -422,17 +422,14 @@ static uint8_t *cache_store_and_map(const char *cache_path, const void *table, s
 static int register_table(struct module *m, uint8_t *data, size_t len)
 {
 	const struct cuw_table_hdr *h = (const void *)data;
-	const struct cuw_addr_chunk *a;
 	struct cuw_reg_table_req req = {
 		.code_base = m->base, .table_addr = (uintptr_t)data, .table_size = len
 	};
 
 	if (len < sizeof(*h) || h->magic != CUW_TABLE_MAGIC || h->version != CUW_TABLE_VERSION ||
-	    h->total_size != len || h->nr_addr_chunks < 2 ||
-	    !fits(len, h->addr_chunks_off, (uint64_t)h->nr_addr_chunks * sizeof(*a)))
+	    h->total_size != len || !h->code_end)
 		return -1;
-	a = (const void *)(data + h->addr_chunks_off);
-	req.code_size = a[h->nr_addr_chunks - 1].start_off;
+	req.code_size = h->code_end;
 	if (request(device, CUW_IOC_REG_TABLE, &req) < 0)
 		return -1;
 	m->table_id = req.id;

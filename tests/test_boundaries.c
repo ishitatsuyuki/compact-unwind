@@ -14,7 +14,7 @@
 
 static struct cuw_unwind_self_req q = { .max_entries = CUW_MAX_TRACE_ENTRIES, .flags = 1 };
 static uintptr_t stack[64];
-static struct { uintptr_t pc, sp; } saved = { .sp = (uintptr_t)stack };
+static struct { uintptr_t pc, sp, fp; } saved = { .sp = (uintptr_t)stack };
 static int fd;
 
 __attribute__((noinline, aligned(256))) static int trigger(void)
@@ -31,9 +31,10 @@ static int install(int exact)
 	struct cuw_interp_desc d = {
 		.ip_start = (uintptr_t)trigger, .ip_end = (uintptr_t)trigger + 64,
 		.root_addr = (uintptr_t)&saved, .flags = CUW_INTERP_F_SWITCH,
-		.nr_insns = 3, .insns = {
+		.nr_insns = 4, .insns = {
 			{ CUW_BC_LOAD_U64, 0, 5, 0, 0 },
 			{ CUW_BC_LOAD_U64, 1, 5, 0, sizeof(uintptr_t) },
+			{ CUW_BC_LOAD_U64, 7, 5, 0, 2 * sizeof(uintptr_t) },
 			{ CUW_BC_SWITCH, 0, 1, 7, exact },
 		},
 	};
@@ -54,6 +55,7 @@ static int expect(uintptr_t pc, uintptr_t caller, unsigned int mask)
 		CHECK((q.status & (mask | CUW_USED_STACK_SWITCH)) == (mask | CUW_USED_STACK_SWITCH));
 		CHECK(!(q.status & CUW_USED_INTERP));
 		CHECK(q.nr_entries >= 2);
+		CHECK((q.status & CUW_USED_FP_FALLBACK) == (mask & CUW_USED_FP_FALLBACK));
 		CHECK(q.entries[q.nr_entries - 1] == (caller ? caller : pc));
 	}
 	return 0;
@@ -64,22 +66,28 @@ static int boundaries(void)
 	enum { BASE = 0x10000000, IP = BASE + 16 * 4096 };
 	struct cuw_region regions[17], *r = &regions[16];
 	struct cuw_row row = { .cfa = 16, .ra = -8 };
-	struct {
+	struct fixture {
 		struct cuw_table_hdr h;
-		struct cuw_addr_chunk chunks[3];
+		uint32_t dir[3];
+		struct cuw_addr_chunk chunks[5];
 		struct cuw_cde cdes[2];
-		uint8_t data[6];
+		uint8_t data[9];
 	} table = {
 		.h = { .magic = CUW_TABLE_MAGIC, .version = CUW_TABLE_VERSION,
 		       .arch = CUW_ARCH_X86_64, .total_size = sizeof(table),
-		       .nr_addr_chunks = 3, .addr_chunks_off = 48, .nr_cdes = 2,
-		       .cdes_off = 72, .fre_data_size = 6, .fre_data_off = 88 },
-		.chunks = { { 0, 0, 0 }, { 16, 1, 0 }, { 128, CUW_CDE_NONE, 0 } },
-		.cdes = { { 0, 1, 0, CUW_CDE_F_SIGNAL_FRAME }, { 3, 1, 0, 0 } },
-		.data = { 0, 0, 1, 0, 0, 4 },
+		       .code_end = 65536 + 96, .nr_pages = 2,
+		       .page_dir_off = offsetof(struct fixture, dir),
+		       .nr_addr_chunks = 5, .addr_chunks_off = offsetof(struct fixture, chunks),
+		       .nr_cdes = 2, .cdes_off = offsetof(struct fixture, cdes),
+		       .fre_data_size = 9, .fre_data_off = offsetof(struct fixture, data) },
+		.dir = { 0, 2, 5 },
+		.chunks = { { 0, CUW_CDE_NONE }, { 65536 - 32, 0 }, { 16, 1 },
+			    { 64, CUW_CDE_NONE }, { 80, CUW_CDE_STOP } },
+		.cdes = { { 0, 2, 0, CUW_CDE_F_SIGNAL_FRAME }, { 6, 1, 0, 0 } },
+		.data = { 0, 0, 1, 33, 0, 3, 0, 0, 4 },
 	};
 	struct cuw_reg_table_req t = {
-		.code_base = IP - 32, .code_size = 128,
+		.code_base = BASE, .code_size = 65536 + 128,
 		.table_addr = (uintptr_t)&table, .table_size = sizeof(table),
 	};
 	struct cuw_interp_desc bad = {
@@ -90,13 +98,33 @@ static int boundaries(void)
 	CHECK(ioctl(fd, CUW_IOC_REG_INTERP, &bad) < 0 && errno == EINVAL);
 	bad.insns[0].op = CUW_BC_STOP;
 	CHECK(!ioctl(fd, CUW_IOC_REG_INTERP, &bad));
+	table.dir[2]--;
+	CHECK(ioctl(fd, CUW_IOC_REG_TABLE, &t) < 0 && errno == EINVAL);
+	table.dir[2]++;
+	table.h.code_end = t.code_size + 1;
+	CHECK(ioctl(fd, CUW_IOC_REG_TABLE, &t) < 0 && errno == EINVAL);
+	table.h.code_end = 65536 + 96;
 	CHECK(!ioctl(fd, CUW_IOC_REG_TABLE, &t));
 	CHECK(!install(CUW_BC_SWITCH_EXACT_IP));
 	stack[0] = 0x1111;
 	stack[1] = 0x2222;
 	stack[2] = 0x3333;
 	stack[3] = 0x4444;
+	/* The FRE at +33 is relative to the previous page's chunk at IP - 32. */
+	CHECK(!expect(IP, stack[0], CUW_USED_TABLE));
+	CHECK(!expect(IP + 1, stack[2], CUW_USED_TABLE));
+	CHECK(!expect(IP + 16, stack[3], CUW_USED_TABLE));
 	CHECK(!expect(IP + 31, stack[3], CUW_USED_TABLE));
+	/* Use a real fallback chain for both the gap and the adjacent STOP. */
+	saved.fp = (uintptr_t)&stack[4];
+	stack[5] = 0x5555;
+	q.flags = 0;
+	CHECK(!expect(IP + 79, stack[5], CUW_USED_FP_FALLBACK));
+	CHECK(!expect(IP + 80, 0, 0));
+	CHECK(!expect(IP + 95, 0, 0));
+	CHECK(!expect(IP + 96, stack[5], CUW_USED_FP_FALLBACK));
+	q.flags = 1;
+	saved.fp = 0;
 	for (int i = 0; i < 17; i++)
 		CHECK(!cuw_region_init(regions + i, fd, BASE + 4096 * i, i == 16 ? 4096 : 32));
 	CHECK(!cuw_publish(r, IP, 32, &row, 1));
@@ -231,6 +259,6 @@ int main(void)
 	CHECK(!runtime());
 	CHECK(!modules());
 	close(fd);
-	puts("PASS cold/warm PC boundaries, VM validation, overlapping JIT 17 and JIT/module refresh");
+	puts("PASS CUW2 page boundaries, STOP vs FP fallback, VM, JIT overlap and refresh");
 	return 0;
 }

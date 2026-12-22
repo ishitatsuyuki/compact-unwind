@@ -179,7 +179,7 @@ int cuw_publish(struct cuw_region *r, uint64_t start, uint32_t size,
 		value = r->used;
 		m = (void *)(d->meta_arena_addr + value);
 		*m = (struct cuw_jit_method_meta){ size, count, type, 0 };
-		n = cuw_encode((void *)(m + 1), rows, count, type, 0);
+		n = cuw_encode((void *)(m + 1), rows, count, type);
 		if (*index && !(*index & CUW_JIT_META_INLINE_BIT) &&
 		    equal((void *)(d->meta_arena_addr + *index), m, sizeof(*m) + n))
 			return 0;
