@@ -45,11 +45,6 @@ static inline long raw_unlink(const char *path)
 	return syscall6(87, (long)path, 0, 0, 0, 0, 0);
 }
 
-static inline long raw_pipe2(int fds[2], int flags)
-{
-	return syscall6(293, (long)fds, flags, 0, 0, 0, 0);
-}
-
 struct raw_pollfd {
 	int fd;
 	short events;

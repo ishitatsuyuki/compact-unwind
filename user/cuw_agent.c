@@ -1,7 +1,9 @@
 // SPDX-License-Identifier: GPL-2.0-only
 #include <errno.h>
+#include <fcntl.h>
 #include "cuw_agent.h"
 #include "cuw_agent_syscall.h"
+#include "cuw_tracefs.h"
 #include "records.h"
 
 #define MAP_BYTES (4UL << 20)
@@ -26,13 +28,12 @@ struct module {
 static struct module modules[MAX_MODULES];
 static int device = -1;
 static unsigned char busy;
-static int ev_pipe[2] = { -1, -1 };
+static int trace_marker_fd = -1;
+static int trace_pipe_fd = -1;
 static int inotify_fd = -1;
 static uint32_t cache_tmp_seq;
 static uint8_t *hook_tramp_page;
 static size_t hook_tramp_used;
-static uint8_t hook_tag_ld = 'L';
-static uint8_t hook_tag_wine = 'W';
 
 /* Compilers can lower aggregate copies into these even in freestanding C. */
 __attribute__((visibility("hidden")))
@@ -100,36 +101,42 @@ static int detect_wine_gs_off(uint64_t ip, uint64_t size)
 	return 0x328; /* Wine 9.x default */
 }
 
-static void ensure_event_pipe(void)
+static void ensure_tracefs(void)
 {
-	if (ev_pipe[0] >= 0)
+	int marker, pipe;
+
+	/* The injector may already have created the instance. raw_open adds O_CLOEXEC. */
+	raw_mkdir(CUW_INSTANCE, 0755);
+	marker = raw_open(CUW_MARKER, O_WRONLY);
+	if (marker < 0)
 		return;
-	/* O_CLOEXEC | O_NONBLOCK = 0x80000 | 0x800 = 0x80800 */
-	if (raw_pipe2(ev_pipe, 0x80800) < 0) {
-		ev_pipe[0] = -1;
-		ev_pipe[1] = -1;
+	pipe = raw_open(CUW_PIPE, O_RDONLY | O_NONBLOCK);
+	if (pipe < 0) {
+		raw_close(marker);
+		return;
 	}
+	trace_pipe_fd = pipe;
+	trace_marker_fd = marker;
 }
 
 /*
  * Install a register-, flag-, and red-zone-preserving inline hook that writes
- * a single event byte directly to the non-blocking trace pipe (ev_pipe[1])
+ * a six-byte loader tag directly to the instance's trace_marker
  * using raw __NR_write (syscall 1), then executes the original prologue bytes
  * and returns/jumps back.
  */
-static void install_pipe_hook(uint64_t addr, const uint8_t *orig, size_t orig_len,
-			      int is_ret_only, const uint8_t *tag_ptr)
+static void install_trace_hook(uint64_t addr, const uint8_t *orig, size_t orig_len,
+			       int is_ret_only, const char *tag_ptr)
 {
 	uint8_t *tramp;
 	uint64_t page = addr & ~4095ULL;
 	uint64_t back = addr + orig_len;
-	uint64_t fd_addr = (uintptr_t)&ev_pipe[1];
+	uint64_t fd_addr = (uintptr_t)&trace_marker_fd;
 	uint64_t tag_addr = (uintptr_t)tag_ptr;
 	uint8_t patch[16];
 	size_t pos = 0, i;
 
-	ensure_event_pipe();
-	if (ev_pipe[1] < 0 || orig_len < 14 || orig_len > 16)
+	if (trace_marker_fd < 0 || orig_len < 14 || orig_len > 16)
 		return;
 	if (!hook_tramp_page) {
 		hook_tramp_page = (uint8_t *)syscall6(9, 0, 4096, 7 /* RWX */, 0x22, -1, 0);
@@ -154,7 +161,7 @@ static void install_pipe_hook(uint64_t addr, const uint8_t *orig, size_t orig_le
 	tramp[pos++] = 0x51; /* push rcx */
 	tramp[pos++] = 0x41; tramp[pos++] = 0x53; /* push r11 */
 
-	/* movabs rax, &ev_pipe[1]; mov edi, [rax] (zero-extended) */
+	/* movabs rax, &trace_marker_fd; mov edi, [rax] (zero-extended) */
 	tramp[pos++] = 0x48; tramp[pos++] = 0xb8;
 	copy_bytes(tramp + pos, &fd_addr, 8); pos += 8;
 	tramp[pos++] = 0x8b; tramp[pos++] = 0x38; /* mov edi, [rax] */
@@ -163,8 +170,8 @@ static void install_pipe_hook(uint64_t addr, const uint8_t *orig, size_t orig_le
 	tramp[pos++] = 0x48; tramp[pos++] = 0xbe;
 	copy_bytes(tramp + pos, &tag_addr, 8); pos += 8;
 
-	/* mov edx, 1; mov eax, 1 (__NR_write); syscall */
-	copy_bytes(tramp + pos, "\xba\x01\x00\x00\x00\xb8\x01\x00\x00\x00\x0f\x05", 12);
+	/* mov edx, 6; mov eax, 1 (__NR_write); syscall */
+	copy_bytes(tramp + pos, "\xba\x06\x00\x00\x00\xb8\x01\x00\x00\x00\x0f\x05", 12);
 	pos += 12;
 
 	/* restore regs, flags, and red zone */
@@ -209,7 +216,7 @@ static void hook_wine_loader(uint64_t addr)
 	 */
 	if (!equal(orig, "\xf3\x0f\x1e\xfa\x55\x48\x89\xe5\x41\x57", 10))
 		return;
-	install_pipe_hook(addr, orig, sizeof(orig), 0, &hook_tag_wine);
+	install_trace_hook(addr, orig, sizeof(orig), 0, "cuw:W\n");
 }
 
 static void hook_ld_debug_state(void *arg, const struct symbol *s)
@@ -225,7 +232,7 @@ static void hook_ld_debug_state(void *arg, const struct symbol *s)
 	/* glibc _dl_debug_state: endbr64; ret; nop-pad (16 bytes) */
 	if (!equal(orig, "\xf3\x0f\x1e\xfa\xc3", 5))
 		return;
-	install_pipe_hook(s->addr, orig, 14, 1, &hook_tag_ld);
+	install_trace_hook(s->addr, orig, 14, 1, "cuw:L\n");
 }
 
 static void transition(struct module *m, uint64_t ip, uint64_t size, int wine)
@@ -419,7 +426,25 @@ static uint8_t *cache_store_and_map(const char *cache_path, const void *table, s
 	return mmap_file_shared(cache_path, mapped_len);
 }
 
-static int register_table(struct module *m, uint8_t *data, size_t len)
+static void trace_module(uint64_t base, uint64_t size, const char *path)
+{
+	char record[1024];
+	size_t n;
+
+	if (trace_marker_fd < 0)
+		return;
+	n = append_str(record, sizeof(record), 0, "cuw:mod ");
+	n = append_hex_u64(record, sizeof(record), n, base);
+	record[n++] = ' ';
+	n = append_hex_u64(record, sizeof(record), n, size);
+	record[n++] = ' ';
+	n = append_str(record, sizeof(record), n, path);
+	record[n++] = '\n';
+	/* One best-effort __NR_write, even if the path was truncated. */
+	syscall6(1, trace_marker_fd, (long)record, n, 0, 0, 0);
+}
+
+static int register_table(struct module *m, uint8_t *data, size_t len, const char *path)
 {
 	const struct cuw_table_hdr *h = (const void *)data;
 	struct cuw_reg_table_req req = {
@@ -437,6 +462,7 @@ static int register_table(struct module *m, uint8_t *data, size_t len)
 	m->table_id = req.id;
 	m->table_map = data;
 	m->table_map_len = len;
+	trace_module(req.code_base, req.code_size, path);
 	return 0;
 }
 
@@ -481,7 +507,7 @@ static void load(const struct mapping *map, struct arena *scratch)
 		cached = mmap_file_shared(cache_path, &mapped_len);
 	}
 	if (cached) {
-		if (!register_table(m, cached, mapped_len))
+		if (!register_table(m, cached, mapped_len, map->path))
 			goto out;
 		release(cached, mapped_len);
 		cached = NULL;
@@ -501,7 +527,7 @@ static void load(const struct mapping *map, struct arena *scratch)
 			goto out;
 		copy_bytes(cached, c.table, mapped_len);
 	}
-	if (register_table(m, cached, mapped_len))
+	if (register_table(m, cached, mapped_len, map->path))
 		release(cached, mapped_len);
 out:
 	if (!m->table_id && !m->nr_switches)
@@ -811,7 +837,7 @@ void cuw_agent_loop(volatile uint32_t *stop_flag)
 	uint8_t drain[4096];
 	int nfds = 0, pipe_idx = -1, watch_idx = -1;
 
-	ensure_event_pipe();
+	ensure_tracefs();
 	/* IN_CLOEXEC | IN_NONBLOCK = 0x80800 */
 	inotify_fd = (int)raw_inotify_init1(0x80800);
 	/* IN_MODIFY | IN_MOVED_TO | IN_CREATE | IN_DELETE */
@@ -823,9 +849,9 @@ void cuw_agent_loop(volatile uint32_t *stop_flag)
 	/* Initial scan & hook installation */
 	cuw_refresh();
 
-	if (ev_pipe[0] >= 0) {
+	if (trace_pipe_fd >= 0) {
 		pipe_idx = nfds;
-		pfds[nfds].fd = ev_pipe[0];
+		pfds[nfds].fd = trace_pipe_fd;
 		pfds[nfds].events = 1; /* POLLIN */
 		nfds++;
 	}
@@ -843,7 +869,7 @@ void cuw_agent_loop(volatile uint32_t *stop_flag)
 		if (ready < 0)
 			continue;
 		if (pipe_idx >= 0 && (pfds[pipe_idx].revents & 1))
-			while (raw_read(ev_pipe[0], drain, sizeof(drain)) > 0)
+			while (raw_read(trace_pipe_fd, drain, sizeof(drain)) > 0)
 				;
 		if (watch_idx >= 0 && (pfds[watch_idx].revents & 1))
 			while (raw_read(inotify_fd, drain, sizeof(drain)) > 0)
@@ -854,11 +880,13 @@ void cuw_agent_loop(volatile uint32_t *stop_flag)
 		raw_close(inotify_fd);
 		inotify_fd = -1;
 	}
-	if (ev_pipe[0] >= 0) {
-		raw_close(ev_pipe[0]);
-		raw_close(ev_pipe[1]);
-		ev_pipe[0] = -1;
-		ev_pipe[1] = -1;
+	if (trace_pipe_fd >= 0) {
+		/* Installed hooks still load this fd after the worker exits. */
+		int marker = __atomic_exchange_n(&trace_marker_fd, -1, __ATOMIC_RELAXED);
+
+		raw_close(marker);
+		raw_close(trace_pipe_fd);
+		trace_pipe_fd = -1;
 	}
 	cuw_shutdown();
 	syscall6(60, 0, 0, 0, 0, 0, 0); /* exit this thread only */

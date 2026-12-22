@@ -27,8 +27,8 @@ It demonstrates:
 6. **Unmodified Userland Compatibility**: A reentrancy-safe `ptrace` injector that uses
    raw syscalls only (`mmap`, `openat`, `read`, `close`, `mprotect`, `clone`) to map a
    `-nostdlib` agent into an already-running target process without touching `malloc` or
-   `dlopen` locks, registers all module tables and stack switches, and hooks dynamic
-   loader / HotSpot / RyuJIT (non-FP) events to keep unwind metadata up to date.
+   `dlopen` locks. The agent registers module tables and stack switches, then
+   tracks loader events through tracefs and JIT file changes through inotify.
 
 ## 2. Architecture
 
@@ -39,7 +39,7 @@ It demonstrates:
 |   - Scans /proc/self/maps -> converts .eh_frame/.pdata -> CUW3    |
 |   - Registers sigaltstack & Wine PE/Unix stack-switch programs    |
 |   - Maintains NibbleMap, block_head and meta_index for JIT code   |
-|   - Hooks _dl_debug_state / HotSpot CodeCache / CoreCLR JIT       |
+|   - Writes trace_marker and polls trace_pipe + inotify            |
 +-------------------------------+-----------------------------------+
                                 | ioctl(/dev/compact_unwind)
                                 v
@@ -62,6 +62,35 @@ It demonstrates:
 |    * ioctl CUW_IOC_UNWIND_SELF for synchronous self-test          |
 +-------------------------------------------------------------------+
 ```
+
+### 2.1 Loader notifications and reconciliation
+
+The injector creates or reuses `/sys/kernel/tracing/instances/cuw` before
+attaching. It requests mode `0751` on `instances`, `0755` on `cuw`, `0222` on
+`trace_marker` and `0444` on `trace_pipe` so the target can open the files
+with its own credentials. The instance is shared across processes.
+
+Before the initial scan, the agent thread tries to create the instance and
+opens a write-only `trace_marker` and a read-only, nonblocking `trace_pipe`.
+Both descriptors are close-on-exec. Each event uses a single raw `write`
+without allocation, userspace locks or retries.
+
+| Marker payload | Source |
+| --- | --- |
+| `cuw:L` | glibc `_dl_debug_state` hook |
+| `cuw:W` | Wine `NtMapViewOfSection*` hooks |
+| `cuw:mod <hex_base> <hex_size> <path>` | Successful table registration, including cache hits. The hexadecimal values describe the registered code range. |
+
+Records end with a newline. The agent truncates long paths to keep the
+whole record within 1024 bytes. It polls `trace_pipe` and the `/tmp` inotify
+watch for `POLLIN`, drains ready descriptors and rescans mappings and JIT
+files. Marker contents never determine which tables to register.
+
+If either open fails, including when another reader owns `trace_pipe`, the
+agent closes any partial setup and skips loader hooks. A 500 ms poll timeout
+keeps reconciliation running even if both tracefs and inotify are unavailable.
+The worker closes its descriptors at shutdown and leaves instance removal to
+the operator.
 
 ## 3. Binary Formats (`include/uapi/compact_unwind.h`)
 

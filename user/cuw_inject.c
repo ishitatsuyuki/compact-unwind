@@ -24,6 +24,7 @@
 #include <sys/user.h>
 #include <sys/wait.h>
 #include <unistd.h>
+#include "cuw_tracefs.h"
 
 #ifndef PAGE_SIZE
 #define PAGE_SIZE 4096UL
@@ -354,6 +355,20 @@ static size_t agent_image_span(const uint8_t *file, size_t len)
 	return lo < hi ? ALIGN_UP(hi, PAGE_SIZE) - ALIGN_DOWN(lo, PAGE_SIZE) : 0;
 }
 
+static void ensure_tracefs_instance(void)
+{
+	struct stat st;
+
+	if (mkdir(CUW_INSTANCE, 0755) < 0 &&
+	    (errno != EEXIST || stat(CUW_INSTANCE, &st) < 0 || !S_ISDIR(st.st_mode)))
+		return;
+	/* The agent opens these files with the target's credentials. */
+	chmod(CUW_INSTANCES, 0751);
+	chmod(CUW_INSTANCE, 0755);
+	chmod(CUW_MARKER, 0222);
+	chmod(CUW_PIPE, 0444);
+}
+
 int main(int argc, char **argv)
 {
 	const char *agent_path = "user/cuw_agent.so";
@@ -401,6 +416,7 @@ int main(int argc, char **argv)
 	 */
 	total_map = agent_span + PAGE_SIZE + stack_size;
 
+	ensure_tracefs_instance();
 	if (ptrace(PTRACE_ATTACH, pid, NULL, NULL) < 0) {
 		perror("ptrace(PTRACE_ATTACH)");
 		goto out;

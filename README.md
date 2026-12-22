@@ -32,8 +32,8 @@ of Linux's deferred user-space unwinding infrastructure (`CONFIG_UNWIND_USER=y`)
   (`bpf_cuw_unwind_user`) for `perf_event` + `bpf_task_work_schedule_resume`.
 - **Unmodified Userland Compatibility**: Freestanding `-nostdlib` agent
   (`user/cuw_agent.so`, zero undefined symbols / zero `DT_NEEDED`), injected via
-  reentrancy-safe raw-syscall `ptrace` (`user/cuw_inject`), with event-driven
-  trace-pipe hooks on `_dl_debug_state` and Wine `NtMapViewOfSection*` plus
+  reentrancy-safe raw-syscall `ptrace` (`user/cuw_inject`), with tracefs
+  notifications from `_dl_debug_state` and Wine `NtMapViewOfSection*` plus
   `inotify` on JIT perf-map/jitdump files and periodic reconciliation.
 
 ## Building
@@ -114,6 +114,29 @@ make check-device
 # Additional runtime tests require Python, Lua, LuaJIT, Node.js and Go
 make check-runtimes
 ```
+
+### Loader events
+
+Before attaching, `cuw_inject` prepares the shared tracefs instance
+`/sys/kernel/tracing/instances/cuw`. The agent writes loader tags (`cuw:L` for
+glibc and `cuw:W` for Wine) and `cuw:mod <hex_base> <hex_size> <path>` records
+to `trace_marker`. It polls and drains the instance's nonblocking `trace_pipe`.
+If either file cannot be opened, the agent uses `inotify` and a 500 ms
+reconciliation timer.
+
+The injector makes `trace_marker` world-writable and `trace_pipe` world-readable.
+Other local users with path access can post events or see module addresses and
+paths. Use this setup on a trusted host. On kernels that allow only one reader,
+opening `trace_pipe` again returns `EBUSY`. To inspect the agent's reads while
+the target loads a library, use the worker `tid` printed by the injector.
+
+```bash
+sudo strace -yy -s 4096 -e trace=read -P /sys/kernel/tracing/instances/cuw/trace_pipe -p <tid>
+```
+
+After all agents exit, remove the instance with
+`sudo rmdir /sys/kernel/tracing/instances/cuw` and restore the previous mode
+of `/sys/kernel/tracing/instances` if the injector changed it.
 
 See [DESIGN.md](DESIGN.md) for the full binary format and architecture specification.
 
