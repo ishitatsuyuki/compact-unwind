@@ -211,6 +211,69 @@ static int boundaries(void)
 	return 0;
 }
 
+static int jit_lookback(void)
+{
+	enum { BASE = 0x30000000, START = BASE + 36, SIZE = 512 * 1024,
+	       END = START + SIZE, WORD = 200, PC = BASE + WORD * 512 };
+	struct cuw_row rows[] = {
+		{ .cfa = 8, .ra = -8 },
+		{ .pc = 65536, .cfa = 16, .ra = -8 },
+	};
+	struct cuw_region r;
+	struct cuw_jit_region_desc desc;
+	uint32_t *heads;
+	uint8_t *map;
+
+	CHECK(!cuw_region_init(&r, -1, BASE, SIZE + 544));
+	desc = r.desc;
+	desc.block_head_size--;
+	CHECK(ioctl(fd, CUW_IOC_REG_JIT, &desc) < 0 && errno == EINVAL);
+	desc = r.desc;
+	desc.block_head_addr++;
+	CHECK(ioctl(fd, CUW_IOC_REG_JIT, &desc) < 0 && errno == EINVAL);
+	desc.block_head_addr = UINT64_MAX - 3;
+	CHECK(ioctl(fd, CUW_IOC_REG_JIT, &desc) < 0 && errno == EINVAL);
+	/* Register only the bytes used by the last, single-bucket word. */
+	desc = r.desc;
+	desc.nibble_map_size = SIZE / 64 + 9;
+	CHECK(!ioctl(fd, CUW_IOC_REG_JIT, &desc));
+	r.desc.id = desc.id;
+	r.fd = fd;
+	CHECK(!cuw_publish(&r, START, SIZE, rows, 2));
+	/* The tail and the next method's start share a bucket. */
+	CHECK(!cuw_publish(&r, END + 4, 16, rows, 1));
+	heads = (void *)r.desc.block_head_addr;
+	map = (void *)r.desc.nibble_map_addr;
+	/* The intervening map page must never be touched during lookback. */
+	CHECK(!mprotect(map + 4096, 4096, PROT_NONE));
+	CHECK(!expect(START, stack[0], CUW_USED_JIT_NIBBLEMAP));
+	CHECK(!expect(START + 65535, stack[0], CUW_USED_JIT_NIBBLEMAP));
+	CHECK(!expect(START + 65536, stack[1], CUW_USED_JIT_NIBBLEMAP));
+	CHECK(!expect(END - 1, stack[1], CUW_USED_JIT_NIBBLEMAP));
+	CHECK(!expect(END, 0, 0));
+	CHECK(!expect(END + 3, 0, 0));
+	CHECK(!expect(END + 4, stack[0], CUW_USED_JIT_NIBBLEMAP));
+	CHECK(!expect(BASE + SIZE + 512, 0, 0));
+	CHECK(!mprotect(map + 4096, 4096, PROT_READ | PROT_WRITE));
+
+	/* Use uncached PCs in the same word for each malformed head. */
+	CHECK(heads[WORD] == 2);
+	heads[WORD] = 0;
+	CHECK(!expect(PC, 0, 0));
+	heads[WORD] = WORD * 16 + 1;
+	CHECK(!expect(PC + 1, 0, 0));
+	heads[WORD] = (WORD + 1) * 16 + 1;
+	CHECK(!expect(PC + 2, 0, 0));
+	heads[WORD] = UINT32_MAX;
+	CHECK(!expect(PC + 3, 0, 0));
+	heads[WORD] = 1; /* Bucket zero has an empty low nibble. */
+	CHECK(!expect(PC + 4, 0, 0));
+	heads[WORD] = 2;
+	CHECK(!expect(PC, stack[1], CUW_USED_JIT_NIBBLEMAP));
+	CHECK(!cuw_region_close(&r));
+	return 0;
+}
+
 static int jit_cache(void)
 {
 	enum { BASE = 0x20000000, SIZE = 1 << 18, COUNT = 65 };
@@ -256,8 +319,9 @@ static int jit_cache(void)
 
 static int runtime(void)
 {
+	enum { SIZE = 128 * 1024 + 4096 };
 	char path[64];
-	uint8_t *code = mmap(NULL, 4096, PROT_READ | PROT_WRITE | PROT_EXEC,
+	uint8_t *code = mmap(NULL, SIZE, PROT_READ | PROT_WRITE | PROT_EXEC,
 			     MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
 	uintptr_t ip = (uintptr_t)code;
 	FILE *map;
@@ -273,12 +337,14 @@ static int runtime(void)
 	CHECK(!expect(ip + 4, stack[2], CUW_USED_JIT_NIBBLEMAP));
 	CHECK(!expect(ip + 68, stack[1], CUW_USED_JIT_NIBBLEMAP));
 	code[3] = 24;
+	memcpy(code + 4096, code, 4);
 	CHECK(!ftruncate(fileno(map), 0));
 	rewind(map);
-	fprintf(map, "%lx 20 replaced\n", ip);
+	fprintf(map, "%lx 20 replaced\n%lx 20000 large\n", ip, ip + 4096);
 	CHECK(!fflush(map) && cuw_refresh() > 0);
 	CHECK(!expect(ip + 4, stack[3], CUW_USED_JIT_NIBBLEMAP));
 	CHECK(!expect(ip + 68, 0, 0));
+	CHECK(!expect(ip + SIZE - 1, stack[3], CUW_USED_JIT_NIBBLEMAP));
 	/* A LuaJIT spill moves the first representable byte from +28 to +32. */
 	const uint8_t lua[] = { 0x41, 0xc7, 0x86, 0x38, 0xf1, 0xff, 0xff, 1, 0, 0, 0 };
 	memcpy(code + 28, lua, sizeof(lua));
@@ -289,6 +355,7 @@ static int runtime(void)
 	fprintf(map, "%lx 40 trace\n", ip + 28);
 	CHECK(!fflush(map) && cuw_refresh() > 0);
 	CHECK(!expect(ip + 28, stack[11], CUW_USED_JIT_NIBBLEMAP));
+	CHECK(!expect(ip + SIZE - 1, 0, 0));
 	memcpy(code + 28, "\x48\x83\xc4\xf0", 4);
 	memcpy(code + 32, lua, sizeof(lua));
 	CHECK(cuw_refresh() > 0);
@@ -301,7 +368,7 @@ static int runtime(void)
 	CHECK(!fclose(map) && !unlink(path));
 	CHECK(cuw_refresh() > 0);
 	CHECK(!expect(ip + 32, 0, 0));
-	CHECK(!munmap(code, 4096));
+	CHECK(!munmap(code, SIZE));
 	return 0;
 }
 
@@ -359,6 +426,7 @@ int main(void)
 	fd = open(CUW_DEVICE_PATH, O_RDWR | O_CLOEXEC);
 	CHECK(fd >= 0);
 	CHECK(!boundaries());
+	CHECK(!jit_lookback());
 	CHECK(!jit_cache());
 	CHECK(!runtime());
 	CHECK(!modules());

@@ -14,6 +14,30 @@ static void found(void *arg, const struct symbol *s)
 		(*n)++;
 }
 
+static int block_heads(void)
+{
+	struct cuw_region r;
+	struct cuw_row row = { .cfa = 16, .ra = -8 };
+	uint32_t *heads;
+
+	/* Five words, including a partial final word and one padding slot. */
+	CHECK(!cuw_region_init(&r, -1, 0x1000, 2049));
+	heads = (void *)r.desc.block_head_addr;
+	CHECK(r.desc.block_head_size == 24 && !(r.desc.meta_arena_addr & 7));
+	CHECK(!cuw_publish(&r, 0x1000, 1024, &row, 1));
+	CHECK(!heads[0] && heads[1] == 1 && !heads[2]);
+	CHECK(!cuw_publish(&r, 0x1424, 0x3dd, &row, 1));
+	CHECK(!heads[2] && heads[3] == 34 && heads[4] == 34);
+	CHECK(!cuw_publish(&r, 0x1424, 0x3dc, &row, 1));
+	CHECK(heads[3] == 34 && !heads[4]);
+	CHECK(!cuw_forget(&r, 0x1424));
+	CHECK(heads[1] == 1 && !heads[3]);
+	CHECK(!cuw_publish(&r, 0x1000, 32, &row, 1));
+	CHECK(!heads[1]);
+	CHECK(!cuw_region_close(&r));
+	return 0;
+}
+
 int main(void)
 {
 	struct cuw_region r;
@@ -31,6 +55,7 @@ int main(void)
 		[44] = 64, [73] = 0x10, [80] = 4, [96] = 'f', 'o', 'o', 0, 0x55 };
 	int n = 0;
 
+	CHECK(!block_heads());
 	CHECK(!cuw_region_init(&r, -1, 0x1000, 4096));
 	map = (void *)r.desc.nibble_map_addr;
 	index = (void *)r.desc.meta_index_addr;

@@ -6,32 +6,35 @@
 int cuw_region_init(struct cuw_region *r, int fd, uint64_t base, size_t size)
 {
 	struct cuw_jit_region_desc *d = &r->desc;
-	size_t buckets, map, index, pool;
+	size_t buckets, nr_words, map, heads, index, pool;
 	uint8_t *p;
 	int rc;
 
 	if (!size || size > (512UL << 20) || base + size < base || base % 32)
 		return -EINVAL;
 	buckets = (size + 31) >> 5;
-	map = ((buckets + 15) / 16) * 8;
+	nr_words = (buckets + 15) / 16;
+	map = nr_words * 8;
+	heads = (nr_words * sizeof(uint32_t) + 7) & ~7UL;
 	index = ((buckets + 1) & ~1UL) * 4;
 	pool = 65536 + buckets * 8;
-	p = pages(map + index + pool);
+	p = pages(map + heads + index + pool);
 	if (!p)
 		return -ENOMEM;
 	*d = (struct cuw_jit_region_desc){
 		.code_base = base, .code_size = size, .bucket_shift = 5,
-		.sub_shift = 1, .max_scan_words = 128,
+		.sub_shift = 1,
 		.nibble_map_addr = (uintptr_t)p, .nibble_map_size = map,
-		.meta_index_addr = (uintptr_t)(p + map), .meta_index_size = index,
-		.meta_arena_addr = (uintptr_t)(p + map + index),
+		.block_head_addr = (uintptr_t)(p + map), .block_head_size = heads,
+		.meta_index_addr = (uintptr_t)(p + map + heads), .meta_index_size = index,
+		.meta_arena_addr = (uintptr_t)(p + map + heads + index),
 		.meta_arena_size = pool,
 	};
 	r->fd = fd;
 	r->used = 8; /* offset 0..7 holds the region's u64 jit_gen counter */
 	rc = fd < 0 ? 0 : request(fd, CUW_IOC_REG_JIT, d);
 	if (rc < 0) {
-		release(p, map + index + pool);
+		release(p, map + heads + index + pool);
 		*r = (struct cuw_region){ 0 };
 	}
 	return rc;
@@ -48,7 +51,7 @@ int cuw_region_close(struct cuw_region *r)
 		if (rc < 0 && rc != -ENOENT)
 			return rc;
 	}
-	release((void *)d->nibble_map_addr, d->nibble_map_size +
+	release((void *)d->nibble_map_addr, d->nibble_map_size + d->block_head_size +
 		d->meta_index_size + d->meta_arena_size);
 	*r = (struct cuw_region){ 0 };
 	return 0;
@@ -93,6 +96,8 @@ void cuw_sync_jit(struct cuw_region *live, const struct cuw_region *next)
 {
 	uint8_t *map = (void *)live->desc.nibble_map_addr;
 	const uint8_t *new_map = (void *)next->desc.nibble_map_addr;
+	uint32_t *heads = (void *)live->desc.block_head_addr;
+	const uint32_t *new_heads = (void *)next->desc.block_head_addr;
 	uint32_t *index = (void *)live->desc.meta_index_addr;
 	const uint32_t *new_index = (void *)next->desc.meta_index_addr;
 	uint8_t *pool = (void *)live->desc.meta_arena_addr;
@@ -106,7 +111,7 @@ void cuw_sync_jit(struct cuw_region *live, const struct cuw_region *next)
 			if (map[i] != new_map[i] ||
 			    (map[i] && !equal(index + 2 * i, new_index + 2 * i, 8)))
 				break;
-		if (i == bytes)
+		if (i == bytes && equal(heads, new_heads, live->desc.block_head_size))
 			return;
 	}
 	gen = begin_update(live);
@@ -119,7 +124,26 @@ void cuw_sync_jit(struct cuw_region *live, const struct cuw_region *next)
 		index[2 * i + 1] = new_index[2 * i + 1];
 		map[i] = new_map[i];
 	}
+	copy_bytes(heads, new_heads, live->desc.block_head_size);
 	end_update(live, gen);
+}
+
+static void update_heads(const struct cuw_jit_region_desc *d, uint64_t start, uint32_t size)
+{
+	uint32_t *heads = (void *)d->block_head_addr;
+	uint64_t off = start - d->code_base;
+	uint64_t bucket = off >> d->bucket_shift;
+	uint64_t last_bucket = size ? (off + size - 1) >> d->bucket_shift : bucket;
+	uint64_t w0 = bucket >> 4, w1 = last_bucket >> 4;
+	uint64_t nr_words = d->nibble_map_size / 8;
+	uint32_t head = bucket + 1;
+	uint64_t w;
+
+	for (w = w0 + 1; w <= w1; w++)
+		heads[w] = head;
+	/* Retire the old tail on shrink or removal. */
+	while (w < nr_words && heads[w] == head)
+		heads[w++] = 0;
 }
 
 int cuw_forget(struct cuw_region *r, uint64_t start)
@@ -135,6 +159,7 @@ int cuw_forget(struct cuw_region *r, uint64_t start)
 	gen = begin_update(r);
 	__atomic_fetch_and(byte, ~(15U << shift), __ATOMIC_RELEASE);
 	__atomic_store_n(index, 0, __ATOMIC_RELEASE);
+	update_heads(&r->desc, start, 0);
 	end_update(r, gen);
 	return 0;
 }
@@ -150,7 +175,7 @@ int cuw_publish(struct cuw_region *r, uint64_t start, uint32_t size,
 	int nibble;
 	uint64_t gen;
 
-	if (!size || size > 65024 || !count || count > UINT16_MAX || rows->pc)
+	if (!size || !count || count > UINT16_MAX || rows->pc)
 		return -EINVAL;
 	for (i = 0; i < count; i++)
 		if (rows[i].reg > 1 || rows[i].pc >= size ||
@@ -171,7 +196,8 @@ int cuw_publish(struct cuw_region *r, uint64_t start, uint32_t size,
 					    -last->fp / 8, last->pc);
 	} else {
 		struct cuw_jit_method_meta *m;
-		uint8_t type = last->pc > 255;
+		uint8_t type = last->pc > UINT16_MAX ? CUW_FRE_ADDR_U32 :
+			       last->pc > UINT8_MAX ? CUW_FRE_ADDR_U16 : CUW_FRE_ADDR_U8;
 		unsigned int n;
 
 		if (!fits(d->meta_arena_size, r->used, sizeof(*m) + count * 17))
@@ -190,6 +216,8 @@ int cuw_publish(struct cuw_region *r, uint64_t start, uint32_t size,
 	gen = begin_update(r);
 	__atomic_store_n(index, value, __ATOMIC_RELEASE);
 	__atomic_fetch_or(byte, nibble << shift, __ATOMIC_RELEASE);
+	__atomic_thread_fence(__ATOMIC_RELEASE);
+	update_heads(d, start, size);
 	end_update(r, gen);
 	return 0;
 }

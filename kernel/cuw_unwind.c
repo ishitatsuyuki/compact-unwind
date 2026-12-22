@@ -360,44 +360,56 @@ static bool cuw_jit_start(const struct cuw_jit_region_desc *j, u64 off,
 			  u64 *bucket, u64 *start)
 {
 	u64 b = off >> j->bucket_shift;
-	u64 pos = (b / 16) * 8;
-	u64 mask = GENMASK_ULL((b % 16) * 4 + 3, 0);
-	u32 i;
+	u64 word_idx = b >> 4;
+	u64 pos = word_idx * 8;
+	u64 bytes = min_t(u64, 8, j->nibble_map_size - pos);
+	const __le64 __user *p = u64_to_user_ptr(j->nibble_map_addr + pos);
+	const u32 __user *heads = u64_to_user_ptr(j->block_head_addr);
+	const u8 __user *map = u64_to_user_ptr(j->nibble_map_addr);
+	u64 word, head_bucket, sub;
+	__le64 raw = 0;
+	u32 head;
+	u8 byte, nib;
 
-	for (i = 0; i < j->max_scan_words; i++) {
-		u64 bytes = min_t(u64, 8, j->nibble_map_size - pos);
-		__le64 raw = 0;
-		u64 word;
-
-		/* The last group may contain fewer than sixteen buckets. */
-		if (likely(bytes == 8)) {
-			const __le64 __user *p = u64_to_user_ptr(j->nibble_map_addr + pos);
-
-			if (get_user(raw, p))
-				return false;
-		} else if (copy_from_user(&raw, u64_to_user_ptr(j->nibble_map_addr + pos), bytes)) {
+	/* The last word may contain fewer than sixteen buckets. */
+	if (likely(bytes == 8)) {
+		if (get_user(raw, p))
 			return false;
-		}
-		word = le64_to_cpu(raw) & mask;
-		while (word) {
-			unsigned int shift = (fls64(word) - 1) & ~3U;
-			u64 sub = ((word >> shift) - 1) << j->sub_shift;
-
-			if (sub >= BIT_ULL(j->bucket_shift))
-				return false;
-			*bucket = pos * 2 + shift / 4;
-			*start = (*bucket << j->bucket_shift) + sub;
-			if (*start <= off)
-				return true;
-			/* The sampled PC precedes this bucket's method. */
-			word &= ~((u64)0xf << shift);
-		}
-		if (!pos)
-			break;
-		pos -= 8;
-		mask = U64_MAX;
+	} else if (copy_from_user(&raw, p, bytes)) {
+		return false;
 	}
-	return false;
+	word = le64_to_cpu(raw) & GENMASK_ULL((b & 15) * 4 + 3, 0);
+	while (word) {
+		unsigned int shift = (fls64(word) - 1) & ~3U;
+
+		sub = ((word >> shift) - 1) << j->sub_shift;
+		if (sub >= BIT_ULL(j->bucket_shift))
+			return false;
+		*bucket = (word_idx << 4) + shift / 4;
+		*start = (*bucket << j->bucket_shift) + sub;
+		if (*start <= off)
+			return true;
+		/* The sampled PC precedes this bucket's method. */
+		word &= ~(0xfULL << shift);
+	}
+
+	/* Follow at most one head, strictly into an earlier word. */
+	if (!word_idx || get_user(head, heads + word_idx) || !head)
+		return false;
+	head_bucket = head - 1;
+	if (head_bucket >= (word_idx << 4))
+		return false;
+	if (get_user(byte, map + (head_bucket >> 1)))
+		return false;
+	nib = (byte >> ((head_bucket & 1) * 4)) & 0xf;
+	if (!nib)
+		return false;
+	sub = ((u64)nib - 1) << j->sub_shift;
+	if (sub >= BIT_ULL(j->bucket_shift))
+		return false;
+	*bucket = head_bucket;
+	*start = (head_bucket << j->bucket_shift) + sub;
+	return *start <= off;
 }
 
 static void cuw_inline_rule(u32 slot, u64 pc, struct cuw_rule *rule)

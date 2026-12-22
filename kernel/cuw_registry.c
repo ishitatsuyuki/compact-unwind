@@ -462,22 +462,24 @@ static int cuw_prepare_table(struct cuw_region *r, const struct cuw_reg_table_re
 static int cuw_prepare_jit(struct cuw_region *r)
 {
 	struct cuw_jit_region_desc *j = &r->jit;
-	u64 buckets;
+	u64 buckets, nr_words;
 
 	if (!j->bucket_shift) {
 		j->bucket_shift = 5;
 		if (!j->sub_shift)
 			j->sub_shift = 1;
 	}
-	if (!j->max_scan_words)
-		j->max_scan_words = 128;
 	if (!cuw_user_span(j->code_base, j->code_size) ||
-	    j->bucket_shift > 31 || j->sub_shift >= j->bucket_shift ||
-	    j->max_scan_words > CUW_MAX_SCAN_WORDS)
+	    j->bucket_shift > 31 || j->sub_shift >= j->bucket_shift)
 		return -EINVAL;
 	buckets = ((j->code_size - 1) >> j->bucket_shift) + 1;
+	nr_words = DIV_ROUND_UP_ULL(buckets, 16);
 	if (!cuw_user_span(j->nibble_map_addr, j->nibble_map_size) ||
 	    j->nibble_map_size < DIV_ROUND_UP_ULL(buckets, 2))
+		return -EINVAL;
+	if (!cuw_user_span(j->block_head_addr, j->block_head_size) ||
+	    !IS_ALIGNED(j->block_head_addr, sizeof(u32)) ||
+	    j->block_head_size / sizeof(u32) < nr_words)
 		return -EINVAL;
 	if (!cuw_user_span(j->meta_index_addr, j->meta_index_size) ||
 	    !IS_ALIGNED(j->meta_index_addr, sizeof(u32)) ||

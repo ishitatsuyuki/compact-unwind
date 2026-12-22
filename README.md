@@ -13,10 +13,14 @@ of Linux's deferred user-space unwinding infrastructure (`CONFIG_UNWIND_USER=y`)
   converters with prologue/body/epilogue chunking and CDE deduplication.
 - **Stack switches** use bounded interpreter bytecode for `sigaltstack`
   (`__restore_rt`), Wine PE↔Unix dispatchers, Go goroutines and fibers.
-- **Non-Binary-Search JIT Unwinding (`CUW_JIT_NIBBLEMAP`)**: Lock-free,
-  GC-load-barrier-free NibbleMap + direct-indexed metadata table with
-  per-JIT-region user-space generation counters, demonstrated on OpenJDK 21
-  HotSpot (non-FP) and .NET 10 RyuJIT (non-FP).
+- **JIT unwinding (`CUW_JIT_NIBBLEMAP`)** finds method starts in O(1) time.
+  Each 16-bucket NibbleMap word has a 32-bit `block_head[]` entry that
+  points directly to a method spanning the word boundary. Lookup reads
+  the current word and, if needed, its head and one earlier nibble byte.
+  Even large methods need at most three reads to locate the start.
+  The kernel then indexes native metadata directly. Per-region generation
+  counters support lock-free updates without GC load barriers. The agent
+  supports non-FP code from OpenJDK 21 HotSpot and .NET 10 RyuJIT.
 - **Fast Kernel Engine**: Tracks minimal registers (`{ip, sp, fp}` on x86-64),
   caches per-`mm` regions across consecutive frames, and uses a lock-free
   1021-bucket prime-sized replace-on-collision rule cache with generation-based
@@ -69,8 +73,12 @@ padding in the numerator and gaps and stops in the denominator.
 
 The agent caches file-backed tables
 under `/tmp/cuw-cache/v4-*.cuw3`, keyed by ELF GNU Build-ID or file content
-hash and published by atomic rename. Rebuild the agent and kernel module
-together. Older table versions are rejected.
+hash and published by atomic rename. Older table versions are rejected.
+
+Rebuild the kernel module, agent and any other JIT publishers together.
+The `CUW_IOC_REG_JIT` descriptor now requires `block_head_addr` and
+`block_head_size`. See [the NibbleMap layout](DESIGN.md#32-cuw_jit_nibblemap-non-binary-search-zero-gc-barrier)
+for the encoding and publication order.
 
 ## Quick Start
 

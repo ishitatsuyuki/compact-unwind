@@ -594,7 +594,7 @@ static void method(struct scan *scan, const struct symbol *s)
 	size_t off = 0, n = trampoline ? sizeof(code) : 96;
 	unsigned int i;
 
-	if (!s->size || s->size > 65024)
+	if (!s->size || s->size > UINT32_MAX)
 		return;
 	if (n > s->size)
 		n = s->size;

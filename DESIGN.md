@@ -38,7 +38,7 @@ It demonstrates:
 |  [Reentrancy-safe ptrace-injected -nostdlib agent thread]         |
 |   - Scans /proc/self/maps -> converts .eh_frame/.pdata -> CUW3    |
 |   - Registers sigaltstack & Wine PE/Unix stack-switch programs    |
-|   - Maintains native NibbleMap + meta_index for HotSpot & RyuJIT  |
+|   - Maintains NibbleMap, block_head and meta_index for JIT code   |
 |   - Hooks _dl_debug_state / HotSpot CodeCache / CoreCLR JIT       |
 +-------------------------------+-----------------------------------+
                                 | ioctl(/dev/compact_unwind)
@@ -51,7 +51,7 @@ It demonstrates:
 |    * JIT NibbleMap regions (user-space native mmap, zero GC)      |
 |  - Core unwinder engine: cuw_unwind_current(entries, max_entries) |
 |    1. Check stack-switch programs for ip in [ip_start, ip_end)    |
-|    2. Check JIT NibbleMap regions (O(1) backward nibble scan)     |
+|    2. Check JIT NibbleMap regions (O(1) method-start lookup)      |
 |    3. Check CUW3 tables (page directory -> chunk -> CDE or STOP)  |
 |    4. Fallback to frame-pointer unwinding if enabled              |
 |  - Wiring:                                                        |
@@ -141,21 +141,39 @@ registers `code_end` as the code size. Earlier cache entries are ignored.
 - `nibble_map`: 4 bits per bucket (low nibble = even bucket, high nibble = odd bucket).
   - `0` = no method starts in this bucket.
   - `1..15` (`n`) = method starts at `bucket_addr + ((n - 1) << sub_shift)` (default `sub_shift = 1`, 2-byte alignment).
-- Lookup scans backwards from `bucket = (ip - code_base) >> bucket_shift` 16 buckets (64 bits)
-  at a time (bounded by `max_scan_words`, default 128 = 64 KiB max method size) using bit-scan.
+- Each 64-bit NibbleMap word covers 16 buckets (512 code bytes by default).
+  `block_head` contains one aligned `u32` per word, including a partial final
+  word. Registration requires at least `ceil(buckets / 16) * sizeof(u32)` bytes.
+  `block_head[w]` is zero unless a method from an earlier word covers the
+  first byte of word `w`. In that case it holds `start_bucket + 1`, so even
+  a method starting in bucket zero has a nonzero head.
+- Method-start lookup is O(1) with at most three user-memory reads. The
+  kernel reads the sampled word, masks out later buckets and checks nonzero
+  nibbles from highest to lowest for a start at or before the PC. A local
+  match costs one read. If no start qualifies, word zero misses immediately.
+  For any other word the kernel reads its head once. A nonzero head must
+  point strictly before bucket `16 * w`. The kernel then reads just the byte
+  containing that start nibble and rejects an empty nibble or an offset
+  outside the bucket. It never reads intervening words or follows another head.
 - `meta_index[start_bucket]` (`u32` array in native `mmap` memory, indexed directly by `start_bucket`):
   - If bit 31 (`CUW_JIT_META_INLINE_BIT`) is set: inline 31-bit packed frame rule
     (encodes `use_fp`, `has_fp`, `cfa_off_words`, `fp_off_words`, `prolog_len`).
     The rule covers only its own bucket.
   - If bit 31 is 0: byte offset into `meta_arena` containing `struct cuw_jit_method_meta`
-    followed by compact FREs relative to `method_start_pc`.
+    followed by compact FREs relative to `method_start_pc`. The kernel checks
+    `ip - method_start_pc < code_size` to reject gaps, including those in a
+    method's final word. Metadata and FRE reads follow the start lookup.
 - The first eight bytes of `meta_arena` hold the region generation. A writer
   sets `CUW_JIT_UPDATING` during replacement and releases the next generation
-  after updating the arena, index and nibbles. Each lookup checks the owning
-  region ID and generation. Unreadable counters disable caching.
+  after publishing the arena data, index, start nibble and heads in order.
+  The writer fills heads from the word after the start through the word of
+  the last code byte. Shortening or removing a method clears its old tail.
+  Each lookup checks the owning region ID and generation. Unreadable
+  counters disable caching.
 - Refresh builds a new map from the latest record for each method address.
   It compares the resulting metadata and publishes changed regions, including
-  removals and changes to the first representable instruction.
+  removals and changes to the first representable instruction. It copies
+  the rebuilt head table under the same update flag as the map and index.
 
 ### 3.3 Stack-switch bytecode
 

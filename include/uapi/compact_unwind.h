@@ -201,18 +201,25 @@ struct cuw_jit_method_meta {
 	__u8  flags;     /* CUW_CDE_F_* */
 };
 
+/*
+ * Each 64-bit nibble word covers 16 buckets. block_head[w] is zero
+ * unless a method from an earlier word spans the start of word w.
+ * In that case it is start_bucket + 1, with start_bucket < (w << 4).
+ */
 struct cuw_jit_region_desc {
 	__u64 code_base;
 	__u64 code_size;
 	__u64 nibble_map_addr; /* user VA of flat native nibble map */
 	__u64 nibble_map_size;
+	__u64 block_head_addr; /* user VA of __u32 block_head[DIV_ROUND_UP(buckets, 16)] */
+	__u64 block_head_size; /* bytes, at least nr_words * sizeof(__u32) */
 	__u64 meta_index_addr; /* user VA of u32 meta_index[nr_buckets] */
 	__u64 meta_index_size;
 	__u64 meta_arena_addr; /* user VA of out-of-line cuw_jit_method_meta pool */
 	__u64 meta_arena_size;
 	__u32 bucket_shift;    /* default 5 (32-byte buckets) */
 	__u32 sub_shift;       /* default 1 (2-byte alignment inside bucket) */
-	__u32 max_scan_words;  /* max 64-bit nibble words to scan backwards (default 128) */
+	__u32 reserved;
 	__u32 id;              /* out: assigned region id */
 };
 
