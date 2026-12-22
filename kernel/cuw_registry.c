@@ -17,8 +17,14 @@ struct cuw_mm {
 	struct rw_semaphore lock;
 	struct rb_root ranges[CUW_NR_KINDS];
 	struct xarray ids;
-	struct cuw_rule_cache_entry *cache;
+	struct cuw_rule_cache_set *cache;
 	u64 gen;
+	u64 table_gen;
+	u64 switch_min;
+	u64 switch_max;
+	u64 jit_min;
+	u64 jit_max;
+	u64 jit_addrs[CUW_MAX_JIT_SLOTS];
 	u32 next_id;
 	u32 count;
 	u32 kind_count[CUW_NR_KINDS];
@@ -44,12 +50,53 @@ struct cuw_mm *cuw_current_mm(void)
 
 u64 cuw_mm_gen(struct cuw_mm *state)
 {
-	return READ_ONCE(state->gen);
+	/* Pair with smp_store_release() in cuw_changed(). */
+	return smp_load_acquire(&state->gen);
 }
 
-struct cuw_rule_cache_entry *cuw_mm_cache(struct cuw_mm *state)
+/* Take both generations and switch bounds from the same registry snapshot. */
+void cuw_walk_refresh(struct cuw_mm *state, struct cuw_walk *walk)
+{
+	if (walk->jit)
+		cuw_region_put(walk->jit);
+	if (walk->table)
+		cuw_region_put(walk->table);
+	guard(rwsem_read)(&state->lock);
+	*walk = (struct cuw_walk) {
+		.gen = state->gen,
+		.table_gen = state->table_gen,
+		.sw_min = state->switch_min,
+		.sw_max = state->switch_max,
+	};
+}
+
+static void cuw_update_bounds(struct cuw_mm *state, enum cuw_kind kind)
+{
+	struct rb_node *first = rb_first(&state->ranges[kind]);
+	struct rb_node *last = rb_last(&state->ranges[kind]);
+	u64 lo = U64_MAX, hi = 0;
+
+	if (first && last) {
+		lo = rb_entry(first, struct cuw_region, node)->start;
+		hi = rb_entry(last, struct cuw_region, node)->end;
+	}
+	if (kind == CUW_SWITCH) {
+		state->switch_min = lo;
+		state->switch_max = hi;
+	} else if (kind == CUW_JIT) {
+		WRITE_ONCE(state->jit_min, lo);
+		WRITE_ONCE(state->jit_max, hi);
+	}
+}
+
+struct cuw_rule_cache_set *cuw_mm_cache(struct cuw_mm *state)
 {
 	return state->cache;
+}
+
+u64 cuw_mm_jit_addr(struct cuw_mm *state, u32 slot)
+{
+	return slot < CUW_MAX_JIT_SLOTS ? READ_ONCE(state->jit_addrs[slot]) : 0;
 }
 
 u32 cuw_mm_nr_interps(struct cuw_mm *state)
@@ -122,7 +169,11 @@ struct cuw_region *cuw_lookup_native(struct cuw_mm *state, u64 ip,
 				     struct cuw_region **cached_jit,
 				     struct cuw_region **cached_tbl)
 {
-	struct cuw_region *jit = cuw_lookup_cached(state, CUW_JIT, ip, cached_jit);
+	struct cuw_region *jit = NULL;
+
+	if (READ_ONCE(state->kind_count[CUW_JIT]) &&
+	    ip >= READ_ONCE(state->jit_min) && ip < READ_ONCE(state->jit_max))
+		jit = cuw_lookup_cached(state, CUW_JIT, ip, cached_jit);
 
 	return jit ?: cuw_lookup_cached(state, CUW_TABLE, ip, cached_tbl);
 }
@@ -139,6 +190,50 @@ void cuw_region_put(struct cuw_region *r)
 static bool cuw_is_entry_interp(const struct cuw_region *r)
 {
 	return r->kind == CUW_INTERP && (r->interp->flags & CUW_INTERP_F_RUN_AT_ENTRY);
+}
+
+static bool cuw_overlaps_locked(struct cuw_mm *state, enum cuw_kind kind, u64 start, u64 end)
+{
+	struct rb_node *node = state->ranges[kind].rb_node;
+
+	while (node) {
+		struct cuw_region *r = rb_entry(node, struct cuw_region, node);
+
+		if (end <= r->start)
+			node = node->rb_left;
+		else if (start >= r->end)
+			node = node->rb_right;
+		else
+			return true;
+	}
+	return false;
+}
+
+/* Each slot belongs to one registration. Excess regions decode uncached. */
+static u32 cuw_alloc_jit_slot(struct cuw_mm *state, const struct cuw_jit_region_desc *j)
+{
+	u32 i;
+
+	if (j->meta_arena_size < sizeof(u64) || !j->meta_arena_addr ||
+	    !IS_ALIGNED(j->meta_arena_addr, sizeof(u64)))
+		return CUW_MAX_JIT_SLOTS;
+	for (i = 0; i < CUW_MAX_JIT_SLOTS; i++) {
+		if (!state->jit_addrs[i]) {
+			WRITE_ONCE(state->jit_addrs[i], j->meta_arena_addr);
+			break;
+		}
+	}
+	return i;
+}
+
+static void cuw_changed(struct cuw_mm *state, const struct cuw_region *r)
+{
+	/* JIT ranges shadow tables, including cached STOP rows. */
+	if (r->kind == CUW_TABLE ||
+	    (r->kind == CUW_JIT && cuw_overlaps_locked(state, CUW_TABLE, r->start, r->end)))
+		state->table_gen++;
+	/* Publish the registry and slot changes to cuw_mm_gen() readers. */
+	smp_store_release(&state->gen, state->gen + 1);
 }
 
 static int cuw_insert(struct cuw_mm *state, struct cuw_region *r)
@@ -171,21 +266,30 @@ static int cuw_insert(struct cuw_mm *state, struct cuw_region *r)
 	} else {
 		rb_link_node(&r->node, parent, link);
 		rb_insert_color(&r->node, root);
+		if (r->kind == CUW_SWITCH || r->kind == CUW_JIT)
+			cuw_update_bounds(state, r->kind);
+		if (r->kind == CUW_JIT)
+			r->jit_slot = cuw_alloc_jit_slot(state, &r->jit);
 	}
 	WRITE_ONCE(state->kind_count[r->kind], state->kind_count[r->kind] + 1);
 	WRITE_ONCE(state->count, state->count + 1);
-	WRITE_ONCE(state->gen, state->gen + 1);
+	cuw_changed(state, r);
 	return 0;
 }
 
 static void cuw_erase(struct cuw_mm *state, struct cuw_region *r)
 {
 	xa_erase(&state->ids, r->id);
-	if (!cuw_is_entry_interp(r))
+	if (!cuw_is_entry_interp(r)) {
 		rb_erase(&r->node, &state->ranges[r->kind]);
+		if (r->kind == CUW_SWITCH || r->kind == CUW_JIT)
+			cuw_update_bounds(state, r->kind);
+	}
 	WRITE_ONCE(state->kind_count[r->kind], state->kind_count[r->kind] - 1);
 	WRITE_ONCE(state->count, state->count - 1);
-	WRITE_ONCE(state->gen, state->gen + 1);
+	if (r->kind == CUW_JIT && r->jit_slot < CUW_MAX_JIT_SLOTS)
+		WRITE_ONCE(state->jit_addrs[r->jit_slot], 0);
+	cuw_changed(state, r);
 	cuw_region_put(r);
 }
 
@@ -220,7 +324,7 @@ static struct mmu_notifier *cuw_alloc_notifier(struct mm_struct *mm)
 
 	if (!state)
 		return ERR_PTR(-ENOMEM);
-	state->cache = kvcalloc(CUW_CACHE_BUCKETS, sizeof(*state->cache), GFP_KERNEL_ACCOUNT);
+	state->cache = kvcalloc(CUW_CACHE_SETS, sizeof(*state->cache), GFP_KERNEL_ACCOUNT);
 	if (!state->cache) {
 		kfree(state);
 		return ERR_PTR(-ENOMEM);
@@ -229,6 +333,9 @@ static struct mmu_notifier *cuw_alloc_notifier(struct mm_struct *mm)
 	xa_init_flags(&state->ids, XA_FLAGS_ALLOC1);
 	state->next_id = 1;
 	state->gen = 1;
+	state->table_gen = 1;
+	state->switch_min = U64_MAX;
+	state->jit_min = U64_MAX;
 	return &state->notifier;
 }
 

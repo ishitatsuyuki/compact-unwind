@@ -19,25 +19,38 @@
 #define CUW_MAX_STACK_SWITCHES 16
 #define CUW_MAX_SCAN_WORDS 4096
 #define CUW_NO_FP BIT(0)
-#define CUW_CACHE_BUCKETS 1021U /* prime-sized replace-on-collision rule cache */
+#define CUW_CACHE_SETS_SHIFT 12U
+#define CUW_CACHE_SETS (1U << CUW_CACHE_SETS_SHIFT)
+#define CUW_MAX_JIT_SLOTS 64U
 
-/* Cached rule flags */
-#define CUW_RC_USE_FP    BIT(0)
-#define CUW_RC_HAS_FP    BIT(1)
-#define CUW_RC_RA_IN_REG BIT(2)
-#define CUW_RC_SIGNAL    BIT(3)
+/* Cached rule flags (bits 8..13 hold the 6-bit JIT slot index) */
+#define CUW_RC_USE_FP         BIT(0)
+#define CUW_RC_HAS_FP         BIT(1)
+#define CUW_RC_RA_IN_REG      BIT(2)
+#define CUW_RC_SIGNAL         BIT(3)
+#define CUW_RC_STOP           BIT(4)
+#define CUW_RC_JIT            BIT(5)
+#define CUW_RC_NO_RULE        BIT(6)
+#define CUW_RC_JIT_SLOT_SHIFT 8U
+#define CUW_RC_JIT_SLOT_MASK  0x3FU
 
+/* Two 32-byte entries pack into one 64-byte cache line (2-way set associative). */
 struct cuw_rule_cache_entry {
 	u32 seq;
-	u16 flags;
-	u16 pad;
-	u64 gen;
+	u32 mm_gen;
 	u64 ip;
-	s32 cfa;
-	s32 ra;
-	s32 fp;
-	u32 owner;
+	u64 jit_gen;
+	u16 flags;
+	s16 cfa;
+	s16 ra;
+	s16 fp;
 };
+
+static_assert(sizeof(struct cuw_rule_cache_entry) == 32);
+
+struct cuw_rule_cache_set {
+	struct cuw_rule_cache_entry way[2];
+} __aligned(64);
 
 enum cuw_kind {
 	CUW_TABLE,
@@ -49,12 +62,19 @@ enum cuw_kind {
 
 struct cuw_mm;
 
+struct cuw_walk {
+	u64 gen, table_gen;
+	u64 sw_min, sw_max;
+	struct cuw_region *jit, *table;
+};
+
 /* Immutable after publication. A lookup pins the region across user faults. */
 struct cuw_region {
 	struct rb_node node;
 	refcount_t refs;
 	enum cuw_kind kind;
 	u32 id;
+	u32 jit_slot;
 	u64 start;
 	u64 end;
 	union {
@@ -69,7 +89,9 @@ struct cuw_region {
 
 struct cuw_mm *cuw_current_mm(void);
 u64 cuw_mm_gen(struct cuw_mm *state);
-struct cuw_rule_cache_entry *cuw_mm_cache(struct cuw_mm *state);
+void cuw_walk_refresh(struct cuw_mm *state, struct cuw_walk *walk);
+struct cuw_rule_cache_set *cuw_mm_cache(struct cuw_mm *state);
+u64 cuw_mm_jit_addr(struct cuw_mm *state, u32 slot);
 u32 cuw_mm_nr_interps(struct cuw_mm *state);
 struct cuw_region *cuw_next_entry_interp(struct cuw_mm *state, unsigned long *index);
 struct cuw_region *cuw_lookup(struct cuw_mm *state, enum cuw_kind kind, u64 ip);

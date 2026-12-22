@@ -80,6 +80,28 @@ static int open_perf_event(int cpu, uint64_t freq)
 	return (int)syscall(__NR_perf_event_open, &attr, -1, cpu, -1, 0);
 }
 
+static void read_stats(struct bpf_map *map, uint64_t totals[5])
+{
+	int cpus = libbpf_num_possible_cpus();
+	uint64_t *values;
+	uint32_t key;
+	int i;
+
+	/* Per-CPU map lookups include offline CPUs, too. */
+	if (!map || cpus <= 0)
+		return;
+	values = calloc((size_t)cpus, sizeof(*values));
+	if (!values)
+		return;
+	for (key = 0; key < 5; key++) {
+		if (bpf_map_lookup_elem(bpf_map__fd(map), &key, values))
+			continue;
+		for (i = 0; i < cpus; i++)
+			totals[key] += values[i];
+	}
+	free(values);
+}
+
 int main(int argc, char **argv)
 {
 	const char *obj_path = "bpf/cuw_deferred.bpf.o";
@@ -182,22 +204,21 @@ int main(int argc, char **argv)
 	}
 
 	{
-		uint64_t sched_tot = 0, drop_tot = 0;
-		if (stats_map) {
-			uint64_t *vals = calloc((size_t)ncpus, sizeof(*vals));
-			if (vals) {
-				uint32_t k0 = 0, k1 = 1;
-				if (bpf_map_lookup_elem(bpf_map__fd(stats_map), &k0, vals) == 0)
-					for (i = 0; i < ncpus; i++) sched_tot += vals[i];
-				if (bpf_map_lookup_elem(bpf_map__fd(stats_map), &k1, vals) == 0)
-					for (i = 0; i < ncpus; i++) drop_tot += vals[i];
-				free(vals);
-			}
-		}
-		printf("cuw_bpf_prof: freq=%lluHz collected %u deferred samples (sched=%llu drop=%llu total_frames=%u avg_depth=%.1f)\n",
-		       (unsigned long long)freq, sample_count,
-		       (unsigned long long)sched_tot, (unsigned long long)drop_tot,
+		uint64_t totals[5] = { 0 };
+		uint64_t unw_ns, unw_frames, unw_calls;
+
+		read_stats(stats_map, totals);
+		unw_ns = totals[2];
+		unw_frames = totals[3];
+		unw_calls = totals[4];
+		printf("cuw_bpf_prof: freq=%lluHz collected %u deferred samples ",
+		       (unsigned long long)freq, sample_count);
+		printf("(sched=%llu drop=%llu total_frames=%u avg_depth=%.1f ",
+		       (unsigned long long)totals[0], (unsigned long long)totals[1],
 		       total_frames, sample_count ? (double)total_frames / sample_count : 0.0);
+		printf("unw_ns/call=%.0f unw_ns/frame=%.1f)\n",
+		       unw_calls ? (double)unw_ns / unw_calls : 0.0,
+		       unw_frames ? (double)unw_ns / unw_frames : 0.0);
 	}
 
 cleanup:

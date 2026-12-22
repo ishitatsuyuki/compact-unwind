@@ -105,8 +105,8 @@ static inline uint8_t *mmap_file_shared(const char *path, size_t *out_len)
 		raw_close(fd);
 		return NULL;
 	}
-	/* PROT_READ (1), MAP_SHARED (1) */
-	addr = syscall6(9, 0, len, 1, 1, fd, 0);
+	/* PROT_READ (1), MAP_SHARED | MAP_POPULATE (0x8001) */
+	addr = syscall6(9, 0, len, 1, 0x8001, fd, 0);
 	raw_close(fd);
 	if (addr < 0)
 		return NULL;

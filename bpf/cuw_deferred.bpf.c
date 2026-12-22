@@ -1,6 +1,10 @@
 // SPDX-License-Identifier: GPL-2.0
 // Generate vmlinux.h with bpftool btf dump file /sys/kernel/btf/vmlinux format c
+/* BTF emits tag-only declarations inside some generated structs. */
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wmissing-declarations"
 #include "vmlinux.h"
+#pragma clang diagnostic pop
 #include <bpf/bpf_helpers.h>
 
 extern s32 bpf_cuw_unwind_user(u64 *buf, u32 buf__sz) __ksym;
@@ -39,10 +43,12 @@ struct {
 	__type(value, u32);
 } cpu_rr SEC(".maps");
 
-/* stats[0] = scheduled, stats[1] = dropped */
+/* stats[0] = scheduled, stats[1] = dropped, stats[2] = unwind_ns,
+ * stats[3] = unwind_frames, stats[4] = unwind_calls
+ */
 struct {
 	__uint(type, BPF_MAP_TYPE_PERCPU_ARRAY);
-	__uint(max_entries, 2);
+	__uint(max_entries, 5);
 	__type(key, u32);
 	__type(value, u64);
 } stats SEC(".maps");
@@ -65,11 +71,25 @@ static int collect_trace(struct bpf_map *map, void *key, void *value)
 {
 	struct cuw_work *work = value;
 	struct cuw_sample *s = &work->sample;
+	u64 t0, dt;
+	u32 k2 = 2, k3 = 3, k4 = 4;
+	u64 *cnt;
 	int nr;
 
+	t0 = bpf_ktime_get_ns();
 	nr = bpf_cuw_unwind_user(s->entries, sizeof(s->entries));
+	dt = bpf_ktime_get_ns() - t0;
 	if (nr <= 0 || nr > 128)
 		return 0;
+	cnt = bpf_map_lookup_elem(&stats, &k2);
+	if (cnt)
+		__sync_fetch_and_add(cnt, dt);
+	cnt = bpf_map_lookup_elem(&stats, &k3);
+	if (cnt)
+		__sync_fetch_and_add(cnt, nr);
+	cnt = bpf_map_lookup_elem(&stats, &k4);
+	if (cnt)
+		__sync_fetch_and_add(cnt, 1);
 	s->pid_tgid = bpf_get_current_pid_tgid();
 	s->cpu = (*(u32 *)key) / CUW_SLOTS_PER_CPU;
 	s->nr = nr;
@@ -103,9 +123,11 @@ int cuw_sample_user(struct bpf_perf_event_data *ctx)
 
 		if (!work)
 			continue;
-		work->sample.timestamp_ns = ts;
 		if (bpf_task_work_schedule_resume(task, &work->tw, &pending, collect_trace) == 0) {
 			u64 *cnt = bpf_map_lookup_elem(&stats, &zero);
+
+			/* Only the owner can stamp this slot before returning to user mode. */
+			work->sample.timestamp_ns = ts;
 			if (cnt)
 				(*cnt)++;
 			return 0;

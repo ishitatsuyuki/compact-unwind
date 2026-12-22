@@ -70,8 +70,8 @@ static int boundaries(void)
 		struct cuw_table_hdr h;
 		uint32_t dir[3];
 		uint8_t stream[SECOND + 9];
-		struct cuw_cde cdes[3];
-		uint8_t data[12];
+		struct cuw_cde cdes[4];
+		uint8_t data[12 + 48 * 3];
 	} table = {
 		.h = { .magic = CUW_TABLE_MAGIC, .version = CUW_TABLE_VERSION,
 		       .arch = CUW_ARCH_X86_64, .total_size = sizeof(table),
@@ -79,7 +79,7 @@ static int boundaries(void)
 		       .page_dir_off = offsetof(struct fixture, dir),
 		       .chunk_stream_size = sizeof(table.stream),
 		       .chunk_stream_off = offsetof(struct fixture, stream),
-		       .nr_cdes = 3, .cdes_off = offsetof(struct fixture, cdes),
+		       .nr_cdes = 4, .cdes_off = offsetof(struct fixture, cdes),
 		       .fre_data_size = sizeof(table.data),
 		       .fre_data_off = offsetof(struct fixture, data) },
 		.dir = { 0, SECOND, sizeof(table.stream) },
@@ -89,10 +89,11 @@ static int boundaries(void)
 			 */
 			[255] = 0xed, 0x53, 0x82, 0xff, 0x20, 0xf1, 0xf0,
 			/* T0 (16), T0 (48), gap (16), STOP (16), pad. */
-			[SECOND] = 0xf0, 0x21, 0x2f, 0x0c, 0xef, 0x00, 0xff, 0xff, 0xfe,
+			[SECOND] = 0xf0, 0x21, 0x3f, 0x0c, 0xef, 0x00, 0xff, 0xff, 0xfe,
 		},
 		.cdes = { { 0, 1, 0, CUW_CDE_F_SIGNAL_FRAME },
-			  { 3, 2, 0, CUW_CDE_F_SIGNAL_FRAME }, { 9, 1, 0, 0 } },
+			  { 3, 2, 0, CUW_CDE_F_SIGNAL_FRAME }, { 9, 1, 0, 0 },
+			  { 12, 48, 0, 0 } },
 		.data = { 0, 0, 1, 0, 0, 1, 1, 0, 3, 0, 0, 4 },
 	};
 	struct cuw_reg_table_req t = {
@@ -104,6 +105,11 @@ static int boundaries(void)
 		.insns = { { CUW_BC_SWITCH, 0, 1, 2, 0 } },
 	};
 
+	/* The second chunk spans the initial 32-byte fill and a refill. */
+	for (int i = 0; i < 48; i++) {
+		table.data[12 + 3 * i] = i;
+		table.data[14 + 3 * i] = i == 47 ? 3 : 4;
+	}
 	CHECK(ioctl(fd, CUW_IOC_REG_INTERP, &bad) < 0 && errno == EINVAL);
 	bad.insns[0].op = CUW_BC_STOP;
 	CHECK(!ioctl(fd, CUW_IOC_REG_INTERP, &bad));
@@ -149,11 +155,16 @@ static int boundaries(void)
 	CHECK(!expect(IP + 1, stack[2], CUW_USED_TABLE));
 	CHECK(!expect(IP + 16, stack[3], CUW_USED_TABLE));
 	CHECK(!expect(IP + 31, stack[3], CUW_USED_TABLE));
+	CHECK(!expect(IP + 62, stack[3], CUW_USED_TABLE));
+	CHECK(!expect(IP + 63, stack[2], CUW_USED_TABLE));
 	/* Use a real fallback chain for both the gap and the adjacent STOP. */
 	saved.fp = (uintptr_t)&stack[4];
 	stack[5] = 0x5555;
 	q.flags = 0;
 	CHECK(!expect(IP + 79, stack[5], CUW_USED_FP_FALLBACK));
+	q.flags = 1;
+	CHECK(!expect(IP + 79, 0, 0));
+	q.flags = 0;
 	table.dir[2]--; /* truncated full escape must allow fallback */
 	CHECK(!expect(IP + 80, stack[5], CUW_USED_FP_FALLBACK));
 	table.dir[2]++;
@@ -166,6 +177,9 @@ static int boundaries(void)
 		CHECK(!cuw_region_init(regions + i, fd, BASE + 4096 * i, i == 16 ? 4096 : 32));
 	CHECK(!cuw_publish(r, IP, 32, &row, 1));
 	CHECK(!cuw_publish(r, IP + 36, 32, &row, 1));
+	CHECK(!cuw_publish(r, IP + 72, 24, &row, 1));
+	CHECK(!expect(IP + 79, stack[1], CUW_USED_JIT_NIBBLEMAP));
+	CHECK(!expect(IP + 80, stack[1], CUW_USED_JIT_NIBBLEMAP));
 	CHECK(!expect(IP + 31, stack[1], CUW_USED_JIT_NIBBLEMAP));
 	CHECK(!expect(IP + 32, 0, 0));
 	CHECK(!expect(IP + 35, 0, 0));
@@ -184,7 +198,59 @@ static int boundaries(void)
 	CHECK(!expect(IP, 0, 0));
 	for (int i = 0; i < 17; i++)
 		CHECK(!cuw_region_close(regions + i));
+	stack[0] = 0x1111;
+	CHECK(!expect(IP + 31, stack[3], CUW_USED_TABLE));
+	saved.fp = (uintptr_t)&stack[4];
+	q.flags = 0;
+	CHECK(!expect(IP + 80, 0, 0));
 	CHECK(!ioctl(fd, CUW_IOC_UNREG_TABLE, &(struct cuw_unreg_req){ .id = t.id }));
+	CHECK(!expect(IP + 80, stack[5], CUW_USED_FP_FALLBACK));
+	q.flags = 1;
+	saved.fp = 0;
+	CHECK(!expect(IP + 31, 0, 0));
+	return 0;
+}
+
+static int jit_cache(void)
+{
+	enum { BASE = 0x20000000, SIZE = 1 << 18, COUNT = 65 };
+	struct cuw_region regions[COUNT], *r = regions;
+	struct cuw_row rows[64] = {};
+	uint64_t *gen;
+	void *map;
+
+	for (int i = 0; i < COUNT; i++)
+		CHECK(!cuw_region_init(&regions[i], fd, BASE + SIZE * i, SIZE));
+	for (int i = 0; i < 64; i++)
+		rows[i] = (struct cuw_row){ .pc = i, .cfa = 8, .ra = -8 };
+	rows[63].cfa = 16;
+	CHECK(!cuw_publish(r, BASE, 64, rows, 64));
+	/* A temporary nibble-map fault must not cache a negative result. */
+	map = (void *)r->desc.nibble_map_addr;
+	CHECK(!mprotect(map, 4096, PROT_NONE));
+	CHECK(!expect(BASE + 63, 0, 0));
+	CHECK(!mprotect(map, 4096, PROT_READ | PROT_WRITE));
+	CHECK(!expect(BASE + 63, stack[1], CUW_USED_JIT_NIBBLEMAP));
+
+	/* Simulate 2^32 publications between samples of the same PC. */
+	gen = (uint64_t *)r->desc.meta_arena_addr;
+	__atomic_fetch_add(gen, (1ULL << 32) - 1, __ATOMIC_RELEASE);
+	rows[63].cfa = 24;
+	CHECK(!cuw_publish(r, BASE, 64, rows, 64));
+	CHECK(!expect(BASE + 63, stack[2], CUW_USED_JIT_NIBBLEMAP));
+	__atomic_fetch_or(gen, CUW_JIT_UPDATING, __ATOMIC_ACQ_REL);
+	CHECK(!expect(BASE + 63, 0, 0));
+	__atomic_fetch_and(gen, ~CUW_JIT_UPDATING, __ATOMIC_RELEASE);
+
+	/* Slot exhaustion, then reuse the first slot with a new registration. */
+	CHECK(!cuw_publish(&regions[64], BASE + 64 * SIZE, 32, rows, 1));
+	CHECK(!expect(BASE + 64 * SIZE, stack[0], CUW_USED_JIT_NIBBLEMAP));
+	CHECK(!cuw_region_close(r));
+	CHECK(!cuw_region_init(r, fd, BASE, SIZE));
+	CHECK(!cuw_publish(r, BASE, 64, rows, 1));
+	CHECK(!expect(BASE + 63, stack[0], CUW_USED_JIT_NIBBLEMAP));
+	for (int i = 0; i < COUNT; i++)
+		CHECK(!cuw_region_close(&regions[i]));
 	return 0;
 }
 
@@ -293,6 +359,7 @@ int main(void)
 	fd = open(CUW_DEVICE_PATH, O_RDWR | O_CLOEXEC);
 	CHECK(fd >= 0);
 	CHECK(!boundaries());
+	CHECK(!jit_cache());
 	CHECK(!runtime());
 	CHECK(!modules());
 	close(fd);
