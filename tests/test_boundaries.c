@@ -118,18 +118,12 @@ static int boundaries(void)
 	CHECK(ioctl(fd, CUW_IOC_REG_INTERP, &bad) < 0 && errno == EINVAL);
 	bad.insns[0].op = CUW_BC_STOP;
 	CHECK(!ioctl(fd, CUW_IOC_REG_INTERP, &bad));
-	table.dir[0]++;
-	CHECK(ioctl(fd, CUW_IOC_REG_TABLE, &t) < 0 && errno == EINVAL);
-	table.dir[0]--;
 	table.h.chunk_stream_size = UINT32_MAX;
 	CHECK(ioctl(fd, CUW_IOC_REG_TABLE, &t) < 0 && errno == EINVAL);
 	table.h.chunk_stream_size = sizeof(table.stream);
 	table.h.nr_pages = 1;
 	CHECK(ioctl(fd, CUW_IOC_REG_TABLE, &t) < 0 && errno == EINVAL);
 	table.h.nr_pages = 2;
-	table.dir[2]--;
-	CHECK(ioctl(fd, CUW_IOC_REG_TABLE, &t) < 0 && errno == EINVAL);
-	table.dir[2]++;
 	table.h.code_end = t.code_size + 1;
 	CHECK(ioctl(fd, CUW_IOC_REG_TABLE, &t) < 0 && errno == EINVAL);
 	table.h.code_end = CUW_PAGE_SIZE + 96;
@@ -140,11 +134,11 @@ static int boundaries(void)
 	stack[2] = 0x3333;
 	stack[3] = 0x4444;
 	/* Mutate user memory after registration. Use uncached PCs. */
-	table.dir[1] = sizeof(table.stream) + 1;
+	table.dir[0] = sizeof(table.stream) + 1;
 	CHECK(!expect(IP - 1, 0, 0));
+	table.dir[0] = 0;
+	table.dir[1] = sizeof(table.stream) + 1;
 	CHECK(!expect(IP, 0, 0));
-	table.dir[1] = 256; /* truncated long entry at the refill */
-	CHECK(!expect(IP - 33, 0, 0));
 	table.dir[1] = SECOND;
 	table.stream[SECOND] = 0xff; /* pad in the low nibble */
 	CHECK(!expect(IP, 0, 0));
@@ -170,9 +164,9 @@ static int boundaries(void)
 	q.flags = 1;
 	CHECK(!expect(IP + 79, 0, 0));
 	q.flags = 0;
-	table.dir[2]--; /* truncated full escape must allow fallback */
+	table.stream[SECOND + 4] = 0xff; /* malformed escape must allow fallback */
 	CHECK(!expect(IP + 80, stack[5], CUW_USED_FP_FALLBACK));
-	table.dir[2]++;
+	table.stream[SECOND + 4] = 0x0e;
 	CHECK(!expect(IP + 80, 0, 0));
 	CHECK(!expect(IP + 95, 0, 0));
 	CHECK(!expect(IP + 96, stack[5], CUW_USED_FP_FALLBACK));
@@ -277,10 +271,22 @@ static int table_tiers(int buffered)
 	table.h.version = CUW_TABLE_VERSION;
 	CHECK(!ioctl(fd, CUW_IOC_REG_TABLE, &t));
 	for (unsigned int i = 0; i < ARRAY_SIZE(cuts); i++) {
-		table.dir[1] = prefix + cuts[i].bytes;
+		struct cuw_table_hdr saved_hdr = table.h;
+
+		table.h.chunk_stream_size = prefix + cuts[i].bytes;
+		CHECK(!ioctl(fd, CUW_IOC_UNREG_TABLE, &(struct cuw_unreg_req){ .id = t.id }));
+		CHECK(!ioctl(fd, CUW_IOC_REG_TABLE, &t));
 		CHECK(!expect(pc + cuts[i].pc, 0, 0));
+		table.h = saved_hdr;
 	}
-	table.dir[1] = stream_size;
+	CHECK(!ioctl(fd, CUW_IOC_UNREG_TABLE, &(struct cuw_unreg_req){ .id = t.id }));
+	CHECK(!ioctl(fd, CUW_IOC_REG_TABLE, &t));
+	/* Also exercise CUW_PAGE_UNIFORM direct page_dir lookup. */
+	table.dir[0] = CUW_PAGE_UNIFORM | 0;
+	CHECK(!expect(pc, stack[0], CUW_USED_TABLE));
+	table.dir[0] = 0;
+	CHECK(!ioctl(fd, CUW_IOC_UNREG_TABLE, &(struct cuw_unreg_req){ .id = t.id }));
+	CHECK(!ioctl(fd, CUW_IOC_REG_TABLE, &t));
 	c[0].in.rule_bits = 2;
 	CHECK(!expect(pc, 0, 0));
 	c[0].in.rule_bits = 0x80;

@@ -417,10 +417,12 @@ static int mine_run(struct builder *b, struct matches *matches, const struct run
 
 		for (m = 0; m < MAX_M && m < run->nr_rows - i; m++) {
 			const struct cuw_row *row = &r[i + m];
+			uint32_t row_end = (i + m + 1 < run->nr_rows) ? r[i + m + 1].pc : run->end;
 			uint8_t *prev = p;
 
 			if (m && (row->pc - row[-1].pc >= GAP_CAP ||
-				  row->pc - r[i].pc > UINT8_MAX))
+				  row->pc - r[i].pc > UINT8_MAX ||
+				  (can_inline(row) && row_end - row->pc >= 64)))
 				break;
 			p = encode_fre(p, *row, r[i].pc, CUW_FRE_ADDR_U8);
 			hash = hash_bytes(hash, prev, p);
@@ -657,8 +659,13 @@ static void emit(struct writer *w, uint32_t start, uint32_t end, uint16_t idx)
 	uint32_t len = end - start, v = len - 1;
 
 	w->entries++;
-	if (!(start & (CUW_PAGE_SIZE - 1)))
+	if (!(start & (CUW_PAGE_SIZE - 1))) {
+		if (len == CUW_PAGE_SIZE) {
+			w->dir[start >> CUW_PAGE_SHIFT] = CUW_PAGE_UNIFORM | idx;
+			return;
+		}
 		w->dir[start >> CUW_PAGE_SHIFT] = w->p - w->base;
+	}
 	if (idx == CUW_CDE_NONE && len <= 16) {
 		nibbles(w, 0xc0 | v, 2);
 	} else {
@@ -715,7 +722,7 @@ int cuw_finish(struct builder *b)
 	/* Each entry takes at most four bytes, including any page pad.
 	 * Allow one gap per span and one extra gap per page boundary.
 	 */
-	size = sizeof(*h) + (pages + 1) * sizeof(*dir) +
+	size = sizeof(*h) + pages * sizeof(*dir) +
 	       (2ULL * b->count + pages - 1) * 4 + b->unique * sizeof(*d) + b->used;
 	if (size > UINT32_MAX)
 		return -1;
@@ -724,7 +731,7 @@ int cuw_finish(struct builder *b)
 	if (!h)
 		return -1;
 	dir = (void *)(h + 1);
-	w = (struct writer){ .base = (void *)(dir + pages + 1), .dir = dir };
+	w = (struct writer){ .base = (void *)(dir + pages), .dir = dir };
 	w.p = w.base;
 	if (rank_cdes(b))
 		return -1;
@@ -746,7 +753,7 @@ int cuw_finish(struct builder *b)
 	}
 	if (w.high)
 		nibbles(&w, 0xf, 1);
-	dir[pages] = w.p - w.base;
+	uint32_t stream_size = w.p - w.base;
 	while ((w.p - w.base) % 4)
 		*w.p++ = 0;
 	d = (void *)w.p;
@@ -755,7 +762,7 @@ int cuw_finish(struct builder *b)
 	copy_bytes(d + b->unique, b->data, b->used);
 	*h = (struct cuw_table_hdr){
 		.magic = CUW_TABLE_MAGIC, .version = CUW_TABLE_VERSION,
-		.arch = CUW_ARCH_X86_64, .chunk_stream_size = dir[pages],
+		.arch = CUW_ARCH_X86_64, .chunk_stream_size = stream_size,
 		.code_end = end, .nr_pages = pages, .page_dir_off = sizeof(*h),
 		.chunk_stream_off = w.base - (uint8_t *)h, .nr_cdes = b->unique,
 		.cdes_off = (uint8_t *)d - (uint8_t *)h,
