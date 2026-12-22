@@ -20,9 +20,6 @@
 #define CUW_NO_FP BIT(0)
 #define CUW_CACHE_SETS_SHIFT 12U
 #define CUW_CACHE_SETS (1U << CUW_CACHE_SETS_SHIFT)
-#define CUW_RANGE_SETS_SHIFT 9U
-#define CUW_RANGE_SETS (1U << CUW_RANGE_SETS_SHIFT)
-#define CUW_RANGE_BLOCK_SHIFT 6U
 #define CUW_MAX_JIT_SLOTS 64U
 
 /* Cached rule flags (bits 8..13 hold the 6-bit JIT slot index) */
@@ -54,30 +51,9 @@ struct cuw_rule_cache_set {
 	struct cuw_rule_cache_entry way[2];
 } __aligned(64);
 
-/* Two 32-byte range entries pack into one 64-byte cache line (per-CPU, 2-way). */
-struct cuw_range_entry {
-	u64 start;
-	u32 len;
-	u32 mm_id;
-	u32 tbl_gen;
-	u16 flags;
-	s16 cfa;
-	s16 ra;
-	s16 fp;
-	u32 pad;
-};
-
-static_assert(sizeof(struct cuw_range_entry) == 32);
-
-struct cuw_range_set {
-	struct cuw_range_entry way[2];
-} __aligned(64);
-
 struct cuw_pcpu_cache {
 	struct cuw_rule_cache_set sets[CUW_CACHE_SETS];
-	struct cuw_range_set ranges[CUW_RANGE_SETS];
 	u8 rr[CUW_CACHE_SETS];
-	u8 range_rr[CUW_RANGE_SETS];
 };
 
 enum cuw_kind {
