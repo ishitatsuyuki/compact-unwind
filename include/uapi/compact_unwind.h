@@ -27,8 +27,8 @@ typedef int64_t  __s64;
 #define CUW_DEVICE_NAME         "compact_unwind"
 #define CUW_DEVICE_PATH         "/dev/compact_unwind"
 
-#define CUW_TABLE_MAGIC         0x33575543U /* "CUW3" */
-#define CUW_TABLE_VERSION       3U
+#define CUW_TABLE_MAGIC         0x34575543U /* "CUW4" */
+#define CUW_TABLE_VERSION       4U
 #define CUW_PAGE_SHIFT          12U
 #define CUW_PAGE_SIZE           (1U << CUW_PAGE_SHIFT) /* 4096 */
 
@@ -46,6 +46,7 @@ typedef int64_t  __s64;
 /* CDE flags */
 #define CUW_CDE_F_SIGNAL_FRAME  (1U << 0)
 #define CUW_CDE_F_LEAF_RA_REG   (1U << 2)
+#define CUW_CDE_F_INLINE        (1U << 7) /* one rule in the table CDE */
 
 /*
  * FRE rule byte layout:
@@ -82,7 +83,7 @@ static inline __u8 cuw_make_rule(__u8 cfa_reg, __u8 has_ra, __u8 has_fp,
 }
 
 /*
- * CUW3 binary table (48-byte header, all section offsets in bytes).
+ * CUW4 binary table (48-byte header, all section offsets in bytes).
  *   __u32 page_dir[nr_pages + 1] (4-byte aligned)
  *   __u8 chunk_stream[chunk_stream_size] followed by alignment padding
  *   struct cuw_cde cdes[nr_cdes]
@@ -98,18 +99,21 @@ static inline __u8 cuw_make_rule(__u8 cfa_reg, __u8 has_ra, __u8 has_fp,
  * n0 is the tag, n1..n7 follow in stream order. Fields use most
  * significant nibble first. CDEs are ranked by descending references.
  *
- * 0x0..0x7 (3 nibbles, hot)
- *   len = (((n0 & 7) << 4) | n1) + 1                  (1..128)
+ * 0x0..0x3 (3 nibbles)
+ *   len = ((n0 << 4) | n1) + 1                         (1..64)
  *   cde_idx = n2                                       (top 16)
- * 0x8..0xb (5 nibbles, warm)
+ * 0x4..0x7 (4 nibbles)
+ *   len = (((n0 & 3) << 4) | n1) + 1                   (1..64)
+ *   cde_idx = (n2 << 4) | n3                           (top 256)
+ * 0x8..0xb (5 nibbles)
  *   len = (((n0 & 3) << 8) | (n1 << 4) | n2) + 1      (1..1024)
  *   cde_idx = (n3 << 4) | n4                           (top 256)
- * 0xc (3 nibbles, gap)
- *   len = ((n1 << 4) | n2) + 1                         (1..256)
+ * 0xc (2 nibbles, gap)
+ *   len = n1 + 1                                       (1..16)
  *   cde_idx = CUW_CDE_NONE
- * 0xd (5 nibbles, long hot)
- *   len = ((n1 << 8) | (n2 << 4) | n3) + 1             (1..4096)
- *   cde_idx = n4                                       (top 16)
+ * 0xd (6 nibbles)
+ *   len = ((n1 << 4) | n2) + 1                         (1..256)
+ *   cde_idx = (n3 << 8) | (n4 << 4) | n5               (top 4096)
  * 0xe (8 nibbles, full escape)
  *   len = ((n1 << 8) | (n2 << 4) | n3) + 1             (1..4096)
  *   cde_idx = (n4 << 12) | (n5 << 8) | (n6 << 4) | n7 (includes STOP and NONE)
@@ -134,12 +138,28 @@ struct cuw_table_hdr {
 
 /*
  * Level 2: Deduplicated Chunk Descriptor Entry (8 bytes).
+ * Byte 7 selects the layout. CUW_CDE_F_INLINE stores one rule at PC
+ * offset zero with signed byte offsets (no scaling). rule_bits uses
+ * the FRE layout with off_size zero. Unused fp and reserved are zero.
+ * Tables with only inline rules or sentinels may have empty fre_data.
  */
 struct cuw_cde {
-	__u32 fre_off;
-	__u16 nr_fres;
-	__u8  fre_type;
-	__u8  flags;
+	union {
+		struct {
+			__u32 fre_off;
+			__u16 nr_fres;
+			__u8  fre_type;
+			__u8  flags;
+		};
+		struct {
+			__s16 cfa;
+			__s16 fp;
+			__s8  ra;
+			__u8  rule_bits;
+			__u8  reserved;
+			__u8  flags;
+		} in;
+	};
 };
 
 /* =========================================================================
@@ -313,8 +333,8 @@ struct cuw_interp_desc {
 struct cuw_reg_table_req {
 	__u64 code_base;       /* runtime VA corresponding to code offset zero */
 	__u64 code_size;       /* VA span of executable mapping */
-	__u64 table_addr;      /* user VA of CUW3 table blob */
-	__u32 table_size;      /* byte size of CUW3 table blob */
+	__u64 table_addr;      /* user VA of CUW4 table blob */
+	__u32 table_size;      /* byte size of CUW4 table blob */
 	__u32 id;              /* out: assigned table id */
 };
 

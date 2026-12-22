@@ -5,10 +5,13 @@ of Linux's deferred user-space unwinding infrastructure (`CONFIG_UNWIND_USER=y`)
 
 ## Features
 
-- **CUW3** indexes self-contained 4 KiB code pages. Each page packs chunk lengths
-  and frequency-ranked descriptor indices into 12, 20 or 32 bits per entry,
-  low nibble first. Explicit gaps allow frame-pointer fallback. An undefined
-  return address stops the walk.
+- **CUW4** indexes self-contained 4 KiB code pages. Each page packs chunk lengths
+  and frequency-ranked descriptor indices into 12, 16, 20, 24 or 32 bits,
+  low nibble first. Gaps of up to 16 bytes use just 8 bits. Gaps allow
+  frame-pointer fallback. An undefined return address stops the walk.
+  Most single-row rules fit inside the 8-byte descriptor, skipping the
+  separate frame row read and scan on a rule cache miss. See the
+  [CUW4 layout](DESIGN.md#31-cuw4-compact-unwind-table).
 - **DWARF & PE Conversion**: Pure-C ELF64 `.eh_frame` and PE64 `.pdata`/`.xdata`
   converters with two-round dynamic programming and CDE deduplication.
 - **Stack switches** use bounded interpreter bytecode for `sigaltstack`
@@ -23,7 +26,7 @@ of Linux's deferred user-space unwinding infrastructure (`CONFIG_UNWIND_USER=y`)
   supports non-FP code from OpenJDK 21 HotSpot and .NET 10 RyuJIT.
 - **Fast Kernel Engine**: Tracks minimal registers (`{ip, sp, fp}` on x86-64),
   caches per-`mm` regions across consecutive frames, and uses a lock-free
-  1021-bucket prime-sized replace-on-collision rule cache with generation-based
+  4096-set, two-way rule cache with generation-based
   invalidation.
 - **Out-of-Tree Wiring**: Enabled-by-default `ftrace` `IPMODIFY` interposition
   on `unwind_user()` so stock `perf` deferred unwind mode and other
@@ -63,7 +66,7 @@ make bpf   # generates bpf/vmlinux.h from /sys/kernel/btf/vmlinux and builds bpf
 ### Converting a binary
 
 ```bash
-user/cuw_convert user/cuw_agent.so /tmp/agent.cuw3
+user/cuw_convert user/cuw_agent.so /tmp/agent.cuw4
 ```
 
 The summary reports the total table size, page count, packed stream size,
@@ -72,10 +75,11 @@ times the stream byte count divided by the entry count, including page
 padding in the numerator and gaps and stops in the denominator.
 
 The agent caches file-backed tables
-under `/tmp/cuw-cache/v5-*.cuw3`, keyed by ELF GNU Build-ID or file content
+under `/tmp/cuw-cache/v6-*.cuw4`, keyed by ELF GNU Build-ID or file content
 hash and published by atomic rename. Older table versions are rejected.
 
-Rebuild the kernel module, agent and any other JIT publishers together.
+Rebuild the kernel module, converter, agent and any JIT publishers together.
+Regenerate standalone tables with the CUW4 converter.
 The `CUW_IOC_REG_JIT` descriptor now requires `block_head_addr` and
 `block_head_size`. See [the NibbleMap layout](DESIGN.md#32-cuw_jit_nibblemap-non-binary-search-zero-gc-barrier)
 for the encoding and publication order.

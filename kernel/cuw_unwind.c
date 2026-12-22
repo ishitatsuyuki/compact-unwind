@@ -28,7 +28,7 @@ struct cuw_rule {
 #endif
 };
 
-/* Buffered user-space stream (file-backed CUW3 table or native user JIT metadata). */
+/* Buffered user-space stream (file-backed CUW4 table or native user JIT metadata). */
 struct cuw_stream {
 	const u8 __user *user;
 	u64 left;
@@ -90,6 +90,22 @@ static bool cuw_offset(struct cuw_stream *s, u32 type, s64 *off)
 	return true;
 }
 
+static void cuw_init_rule(struct cuw_rule *rule, u8 bits, u8 flags)
+{
+	u8 reg = bits & CUW_RULE_CFA_REG_MASK;
+
+	*rule = (struct cuw_rule) {
+		.ra = -8,
+		.use_fp = reg == CUW_CFA_REG_FP,
+		.has_fp = bits & CUW_RULE_HAS_FP_OFF,
+		.signal = flags & CUW_CDE_F_SIGNAL_FRAME,
+#ifdef CONFIG_ARM64
+		.ra_in_reg = (bits & CUW_RULE_RA_IN_REG) ||
+			     (flags & CUW_CDE_F_LEAF_RA_REG),
+#endif
+	};
+}
+
 static bool cuw_fres(struct cuw_stream *s, u16 nr, u8 type, u8 flags,
 		     u64 pc, struct cuw_rule *rule)
 {
@@ -109,16 +125,7 @@ static bool cuw_fres(struct cuw_stream *s, u16 nr, u8 type, u8 flags,
 			return false;
 		reg = bits & CUW_RULE_CFA_REG_MASK;
 		size = (bits & CUW_RULE_OFF_SIZE_MASK) >> CUW_RULE_OFF_SIZE_SHIFT;
-		*rule = (struct cuw_rule) {
-			.ra = -8,
-			.use_fp = reg == CUW_CFA_REG_FP,
-			.has_fp = bits & CUW_RULE_HAS_FP_OFF,
-			.signal = flags & CUW_CDE_F_SIGNAL_FRAME,
-#ifdef CONFIG_ARM64
-			.ra_in_reg = (bits & CUW_RULE_RA_IN_REG) ||
-				     (flags & CUW_CDE_F_LEAF_RA_REG),
-#endif
-		};
+		cuw_init_rule(rule, bits, flags);
 		if (reg > CUW_CFA_REG_FP || !cuw_offset(s, size, &rule->cfa) ||
 		    ((bits & CUW_RULE_HAS_RA_OFF) && !cuw_offset(s, size, &rule->ra)) ||
 		    (rule->has_fp && !cuw_offset(s, size, &rule->fp)))
@@ -152,6 +159,34 @@ static __always_inline int cuw_nibble(struct cuw_page_stream *s)
 	return (s->buf[pos >> 1] >> ((pos & 1) << 2)) & 15;
 }
 
+/* Total nibbles including the tag. A pad cannot cover a target PC. */
+static const u8 cuw_chunk_size[16] = {
+	3, 3, 3, 3, 4, 4, 4, 4, 5, 5, 5, 5, 2, 6, 8, 0
+};
+
+static __always_inline void cuw_decode_chunk(u32 tag, u32 value, u32 *len, u16 *idx)
+{
+	if (tag < 4) {
+		*len = (value >> 4) + 1;
+		*idx = value & 15;
+	} else if (tag < 8) {
+		*len = ((value >> 8) & 0x3f) + 1;
+		*idx = value & 0xff;
+	} else if (tag < 0xc) {
+		*len = ((value >> 8) & 0x3ff) + 1;
+		*idx = value & 0xff;
+	} else if (tag == 0xc) {
+		*len = (value & 15) + 1;
+		*idx = CUW_CDE_NONE;
+	} else if (tag == 0xd) {
+		*len = ((value >> 12) & 0xff) + 1;
+		*idx = value & 0xfff;
+	} else {
+		*len = ((value >> 16) & 0xfff) + 1;
+		*idx = value & 0xffff;
+	}
+}
+
 static bool cuw_read_chunk(struct cuw_page_stream *s, u32 *len, u16 *idx)
 {
 	int tag = cuw_nibble(s);
@@ -160,7 +195,7 @@ static bool cuw_read_chunk(struct cuw_page_stream *s, u32 *len, u16 *idx)
 	/* Padding before the target, exhaustion and faults are all misses. */
 	if (tag < 0 || tag == 0xf)
 		return false;
-	count = tag == 0xe ? 7 : (tag < 8 || tag == 0xc) ? 2 : 4;
+	count = cuw_chunk_size[tag] - 1;
 	value = tag;
 	while (count--) {
 		int digit = cuw_nibble(s);
@@ -169,22 +204,7 @@ static bool cuw_read_chunk(struct cuw_page_stream *s, u32 *len, u16 *idx)
 			return false;
 		value = (value << 4) | digit;
 	}
-	if (tag < 8) {
-		*len = (value >> 4) + 1;
-		*idx = value & 15;
-	} else if (tag < 0xc) {
-		*len = ((value >> 8) & 0x3ff) + 1;
-		*idx = value & 0xff;
-	} else if (tag == 0xc) {
-		*len = (value & 0xff) + 1;
-		*idx = CUW_CDE_NONE;
-	} else if (tag == 0xd) {
-		*len = ((value >> 4) & 0xfff) + 1;
-		*idx = value & 15;
-	} else {
-		*len = ((value >> 16) & 0xfff) + 1;
-		*idx = value & 0xffff;
-	}
+	cuw_decode_chunk(tag, value, len, idx);
 	return true;
 }
 
@@ -195,6 +215,11 @@ enum cuw_rule_result {
 	CUW_RULE_NO_RULE,
 };
 
+static __always_inline u32 cuw_buf_nibble(const u8 *buf, u32 pos)
+{
+	return (buf[pos >> 1] >> ((pos & 1) << 2)) & 15;
+}
+
 static bool cuw_scan_page_fast(const u8 *buf, u32 bytes, u32 limit, u32 target,
 			       u32 *out_cur, u16 *out_idx)
 {
@@ -202,75 +227,29 @@ static bool cuw_scan_page_fast(const u8 *buf, u32 bytes, u32 limit, u32 target,
 	u32 pos = 0, cur = 0;
 
 	while (cur < limit && pos < nibbles) {
-		u32 tag = (buf[pos >> 1] >> ((pos & 1) << 2)) & 15;
-		u32 len;
+		u32 tag = cuw_buf_nibble(buf, pos);
+		u32 count = cuw_chunk_size[tag];
+		u32 value = tag, len;
 		u16 idx;
 
-		pos++;
-		if (tag == 0xf)
+		if (unlikely(!count || pos + count > nibbles))
 			return false;
-		if (tag < 8) {
-			u32 n1, n2;
-
-			if (pos + 2 > nibbles)
-				return false;
-			n1 = (buf[pos >> 1] >> ((pos & 1) << 2)) & 15;
-			pos++;
-			n2 = (buf[pos >> 1] >> ((pos & 1) << 2)) & 15;
-			pos++;
-			len = ((tag << 4) | n1) + 1;
-			idx = n2;
-		} else if (tag < 0xc) {
-			u32 n1, n2, n3, n4;
-
-			if (pos + 4 > nibbles)
-				return false;
-			n1 = (buf[pos >> 1] >> ((pos & 1) << 2)) & 15;
-			pos++;
-			n2 = (buf[pos >> 1] >> ((pos & 1) << 2)) & 15;
-			pos++;
-			n3 = (buf[pos >> 1] >> ((pos & 1) << 2)) & 15;
-			pos++;
-			n4 = (buf[pos >> 1] >> ((pos & 1) << 2)) & 15;
-			pos++;
-			len = (((tag & 3) << 8) | (n1 << 4) | n2) + 1;
-			idx = (n3 << 4) | n4;
-		} else if (tag == 0xc) {
-			u32 n1, n2;
-
-			if (pos + 2 > nibbles)
-				return false;
-			n1 = (buf[pos >> 1] >> ((pos & 1) << 2)) & 15;
-			pos++;
-			n2 = (buf[pos >> 1] >> ((pos & 1) << 2)) & 15;
-			pos++;
-			len = ((n1 << 4) | n2) + 1;
-			idx = CUW_CDE_NONE;
-		} else if (tag == 0xd) {
-			u32 n1, n2, n3, n4;
-
-			if (pos + 4 > nibbles)
-				return false;
-			n1 = (buf[pos >> 1] >> ((pos & 1) << 2)) & 15;
-			pos++;
-			n2 = (buf[pos >> 1] >> ((pos & 1) << 2)) & 15;
-			pos++;
-			n3 = (buf[pos >> 1] >> ((pos & 1) << 2)) & 15;
-			pos++;
-			n4 = (buf[pos >> 1] >> ((pos & 1) << 2)) & 15;
-			pos++;
-			len = ((n1 << 8) | (n2 << 4) | n3) + 1;
-			idx = n4;
-		} else {
-			u32 v = 0, i;
-
-			if (pos + 7 > nibbles)
-				return false;
-			for (i = 0; i < 7; i++, pos++)
-				v = (v << 4) | ((buf[pos >> 1] >> ((pos & 1) << 2)) & 15);
-			len = ((v >> 16) & 0xfff) + 1;
-			idx = v & 0xffff;
+		/* One bounds check for the whole entry, including odd starts. */
+		value = (value << 4) | cuw_buf_nibble(buf, pos + 1);
+		if (count >= 3)
+			value = (value << 4) | cuw_buf_nibble(buf, pos + 2);
+		if (count >= 4)
+			value = (value << 4) | cuw_buf_nibble(buf, pos + 3);
+		if (count >= 5)
+			value = (value << 4) | cuw_buf_nibble(buf, pos + 4);
+		if (count >= 6)
+			value = (value << 4) | cuw_buf_nibble(buf, pos + 5);
+		if (count == 8) {
+			value = (value << 4) | cuw_buf_nibble(buf, pos + 6);
+			value = (value << 4) | cuw_buf_nibble(buf, pos + 7);
 		}
+		pos += count;
+		cuw_decode_chunk(tag, value, &len, &idx);
 		if (len > limit - cur)
 			return false;
 		if (cur + len > target) {
@@ -340,6 +319,20 @@ static enum cuw_rule_result cuw_table_rule(const struct cuw_region *r, u64 ip,
 								  (u64)idx * sizeof(c))))
 		return CUW_RULE_MISS;
 	memcpy(&c, &cde_raw, sizeof(c));
+	if (c.flags & CUW_CDE_F_INLINE) {
+		u8 bits = c.in.rule_bits;
+
+		if ((bits & CUW_RULE_CFA_REG_MASK) > CUW_CFA_REG_FP ||
+		    (bits & BIT(7)) || c.in.reserved)
+			return CUW_RULE_MISS;
+		cuw_init_rule(rule, bits, c.flags);
+		rule->cfa = c.in.cfa;
+		if (bits & CUW_RULE_HAS_RA_OFF)
+			rule->ra = c.in.ra;
+		if (rule->has_fp)
+			rule->fp = c.in.fp;
+		return CUW_RULE_FOUND;
+	}
 	if (c.fre_off >= h->fre_data_size)
 		return CUW_RULE_MISS;
 	stream = (struct cuw_stream) {

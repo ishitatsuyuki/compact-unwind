@@ -1,6 +1,11 @@
 // SPDX-License-Identifier: GPL-2.0-only
 #include "internal.h"
 
+_Static_assert(sizeof(struct cuw_cde) == 8, "CDE size");
+_Static_assert(_Alignof(struct cuw_cde) == 4, "CDE alignment");
+_Static_assert(offsetof(struct cuw_cde, flags) == 7, "CDE flags");
+_Static_assert(offsetof(struct cuw_cde, in.flags) == 7, "inline CDE flags");
+
 #define MAX_M 8
 #define GAP_CAP 24
 #define SCALE 16
@@ -19,6 +24,7 @@ struct span {
 struct descriptor {
 	struct cuw_cde cde;
 	uint32_t length, refs, rank;
+	uint32_t savings; /* stream nibbles saved over individual rows */
 	union {
 		uint32_t next;
 		uint32_t overhead; /* scaled nibbles, after mining */
@@ -138,22 +144,40 @@ static uint32_t hash_bytes(uint32_t hash, const uint8_t *p, const uint8_t *end)
 	return hash;
 }
 
+static uint32_t row_count(const struct descriptor *d)
+{
+	return d->cde.flags & CUW_CDE_F_INLINE ? 1 : d->cde.nr_fres;
+}
+
+static int can_inline(const struct cuw_row *r)
+{
+	return r->cfa >= INT16_MIN && r->cfa <= INT16_MAX &&
+	       (!r->has_fp || (r->fp >= INT16_MIN && r->fp <= INT16_MAX)) &&
+	       r->ra >= INT8_MIN && r->ra <= INT8_MAX;
+}
+
 /* Mining and final page splitting intern independently. IDs are
  * one-based so zero can mark both an empty bucket and allocation failure.
  */
 static uint32_t intern(struct builder *b, uint32_t hash, const uint8_t *p,
-		       uint32_t len, uint32_t n, uint8_t flags)
+		       uint32_t len, struct cuw_cde cde)
 {
 	struct descriptor *d;
 	uint32_t idx, bucket = hash & (b->buckets - 1);
 
 	for (idx = b->hash[bucket]; idx; idx = d->next) {
 		d = &b->dict[idx - 1];
-		if (d->length == len && d->cde.nr_fres == n && d->cde.flags == flags &&
-		    equal(b->data + d->cde.fre_off, p, len)) {
-			d->refs++;
-			return idx;
+		if (d->length != len || d->cde.flags != cde.flags)
+			continue;
+		if (cde.flags & CUW_CDE_F_INLINE) {
+			if (!equal(&d->cde, &cde, sizeof(cde)))
+				continue;
+		} else if (d->cde.nr_fres != cde.nr_fres ||
+			   !equal(b->data + d->cde.fre_off, p, len)) {
+			continue;
 		}
+		d->refs++;
+		return idx;
 	}
 	if (b->unique == b->slots) {
 		d = grow(b, b->dict, b->unique, &b->slots, sizeof(*d), 64);
@@ -170,13 +194,36 @@ static uint32_t intern(struct builder *b, uint32_t hash, const uint8_t *p,
 	}
 	d = &b->dict[b->unique++];
 	*d = (struct descriptor){
-		.cde = { b->used, n, CUW_FRE_ADDR_U8, flags },
+		.cde = cde,
 		.length = len, .next = b->hash[bucket], .refs = 1
 	};
-	copy_bytes(b->data + b->used, p, len);
-	b->used += len;
+	if (len) {
+		d->cde.fre_off = b->used;
+		copy_bytes(b->data + b->used, p, len);
+		b->used += len;
+	}
 	b->hash[bucket] = b->unique;
 	return b->unique;
+}
+
+static uint32_t intern_inline(struct builder *b, const struct cuw_row *r, uint8_t flags)
+{
+	struct cuw_cde cde = { .in = {
+		.cfa = r->cfa, .fp = r->has_fp ? r->fp : 0, .ra = r->ra,
+		.rule_bits = cuw_make_rule(r->reg, r->ra != -8, r->has_fp, 0, 0),
+		.flags = flags | CUW_CDE_F_INLINE,
+	} };
+	const uint8_t *p = (const uint8_t *)&cde;
+
+	return intern(b, hash_bytes(0, p, p + sizeof(cde)), NULL, 0, cde);
+}
+
+static uint32_t intern_fres(struct builder *b, uint32_t hash, const uint8_t *p,
+			    uint32_t len, uint32_t n, uint8_t flags)
+{
+	struct cuw_cde cde = { .nr_fres = n, .fre_type = CUW_FRE_ADDR_U8, .flags = flags };
+
+	return intern(b, hash, p, len, cde);
 }
 
 /* One U8 address, one rule byte and at most three raw 32-bit offsets. */
@@ -190,9 +237,13 @@ static int encode_chunk(struct builder *b, struct cuw_row *r, uint32_t n,
 
 	if (n > MAX_M || r[n - 1].pc - r->pc > UINT8_MAX)
 		return -1;
-	len = cuw_encode(data, r, n, CUW_FRE_ADDR_U8);
-	hash = hash_bytes(flags, data, data + len);
-	idx = intern(b, hash, data, len, n, flags);
+	if (n == 1 && can_inline(r)) {
+		idx = intern_inline(b, r, flags);
+	} else {
+		len = cuw_encode(data, r, n, CUW_FRE_ADDR_U8);
+		hash = hash_bytes(flags, data, data + len);
+		idx = intern_fres(b, hash, data, len, n, flags);
+	}
 	if (!idx || idx > CUW_CDE_STOP)
 		return -1;
 	return add_span(b, r->pc, end, idx - 1);
@@ -322,7 +373,7 @@ static int rank_cdes(struct builder *b)
 		uint32_t j;
 
 		/* Unused singletons remain eligible for the next round. */
-		if (!d[i].refs && d[i].cde.nr_fres > 1)
+		if (!d[i].refs && row_count(&d[i]) > 1)
 			continue;
 		j = n++;
 
@@ -373,7 +424,11 @@ static int mine_run(struct builder *b, struct matches *matches, const struct run
 				break;
 			p = encode_fre(p, *row, r[i].pc, CUW_FRE_ADDR_U8);
 			hash = hash_bytes(hash, prev, p);
-			matches[i].id[m] = intern(b, hash, data, p - data, m + 1, run->flags);
+			if (!m && can_inline(row))
+				matches[i].id[m] = intern_inline(b, row, run->flags);
+			else
+				matches[i].id[m] = intern_fres(b, hash, data, p - data,
+							       m + 1, run->flags);
 			if (!matches[i].id[m])
 				return -1;
 		}
@@ -385,10 +440,12 @@ static int mine_run(struct builder *b, struct matches *matches, const struct run
 
 static uint32_t stream_nibbles(uint32_t rank, uint32_t span)
 {
-	if (span <= 128 && rank < 16)
-		return 3;
-	if ((span <= 1024 && rank < 256) || rank < 16)
+	if (span <= 64 && rank < 256)
+		return rank < 16 ? 3 : 4;
+	if (span <= 1024 && rank < 256)
 		return 5;
+	if (span <= 256 && rank < 4096)
+		return 6;
 	return 8;
 }
 
@@ -403,9 +460,10 @@ static void filter_patterns(struct builder *b)
 
 	for (i = 0; i < b->unique; i++) {
 		struct descriptor *d = &b->dict[i];
-		uint32_t m = d->cde.nr_fres;
+		uint32_t m = row_count(d);
 
-		if (m > 1 && (d->refs < 3 || dict_nibbles(d) > 4ULL * d->refs * (m - 1)))
+		/* Even replacing m full escapes with one hot entry must pay. */
+		if (m > 1 && (d->refs < 3 || dict_nibbles(d) >= (8ULL * m - 3) * d->refs))
 			d->refs = 0;
 	}
 }
@@ -422,15 +480,19 @@ static int price_patterns(struct builder *b, int prune)
 	for (i = 0; i < b->unique; i++) {
 		struct descriptor *d = &b->dict[i];
 		uint64_t refs = d->refs, cost = dict_nibbles(d);
-		uint32_t m = d->cde.nr_fres;
+		uint32_t m = row_count(d);
 
 		d->refs = 0;
+		/* Single rows form the baseline dictionary. Charge a sequence
+		 * only when its selected uses save enough stream nibbles.
+		 */
 		if (m == 1)
 			d->overhead = 0;
-		else if (!refs || (prune && cost + refs * stream_nibbles(d->rank, 1) >= refs * m * 4))
+		else if (!refs || (prune && cost >= d->savings))
 			d->overhead = INACTIVE;
 		else
 			d->overhead = cost * SCALE / refs;
+		d->savings = 0;
 	}
 	return 0;
 }
@@ -468,10 +530,23 @@ static void segment_run(struct builder *b, const struct run *run, struct step *d
 	for (i = n; i;) {
 		uint32_t id = dp[i].id;
 		struct descriptor *d = &b->dict[id - 1];
+		uint32_t end = i == n ? run->end : r[i].pc;
+		uint32_t count = row_count(d);
 
 		d->refs++;
-		i -= d->cde.nr_fres;
-		lengths[i] = d->cde.nr_fres;
+		i -= count;
+		lengths[i] = count;
+		if (count > 1) {
+			uint32_t j, singles = 0;
+
+			for (j = i; j < i + count; j++) {
+				uint32_t rank = b->dict[matches[j].id[0] - 1].rank;
+				uint32_t next = j + 1 == n ? run->end : r[j + 1].pc;
+
+				singles += stream_nibbles(rank, next - r[j].pc);
+			}
+			d->savings += singles - stream_nibbles(d->rank, end - r[i].pc);
+		}
 	}
 }
 
@@ -584,16 +659,26 @@ static void emit(struct writer *w, uint32_t start, uint32_t end, uint16_t idx)
 	w->entries++;
 	if (!(start & (CUW_PAGE_SIZE - 1)))
 		w->dir[start >> CUW_PAGE_SHIFT] = w->p - w->base;
-	if (len <= 128 && idx < 16)
-		nibbles(w, (v << 4) | idx, 3);
-	else if (len <= 256 && idx == CUW_CDE_NONE)
-		nibbles(w, 0xc00 | v, 3);
-	else if (len <= 1024 && idx < 256)
-		nibbles(w, 0x80000 | (v << 8) | idx, 5);
-	else if (idx < 16)
-		nibbles(w, 0xd0000 | (v << 4) | idx, 5);
-	else
-		nibbles(w, 0xe0000000U | (v << 16) | idx, 8);
+	if (idx == CUW_CDE_NONE && len <= 16) {
+		nibbles(w, 0xc0 | v, 2);
+	} else {
+		switch (stream_nibbles(idx, len)) {
+		case 3:
+			nibbles(w, (v << 4) | idx, 3);
+			break;
+		case 4:
+			nibbles(w, 0x4000 | (v << 8) | idx, 4);
+			break;
+		case 5:
+			nibbles(w, 0x80000 | (v << 8) | idx, 5);
+			break;
+		case 6:
+			nibbles(w, 0xd00000 | (v << 12) | idx, 6);
+			break;
+		default:
+			nibbles(w, 0xe0000000U | (v << 16) | idx, 8);
+		}
+	}
 	if (w->high && !(end & (CUW_PAGE_SIZE - 1)))
 		nibbles(w, 0xf, 1);
 }

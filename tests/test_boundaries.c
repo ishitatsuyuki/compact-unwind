@@ -10,6 +10,7 @@
 #include "test_common.h"
 #include "cuw_agent_syscall.h"
 
+#define ARRAY_SIZE(a) (sizeof(a) / sizeof((a)[0]))
 #define CHECK(x) do { if (!(x)) { fprintf(stderr, "failed line %d: %s\n", __LINE__, #x); return 1; } } while (0)
 
 static struct cuw_unwind_self_req q = { .max_entries = CUW_MAX_TRACE_ENTRIES, .flags = 1 };
@@ -63,13 +64,13 @@ static int expect(uintptr_t pc, uintptr_t caller, unsigned int mask)
 
 static int boundaries(void)
 {
-	enum { BASE = 0x10000000, IP = BASE + 16 * CUW_PAGE_SIZE, SECOND = 262 };
+	enum { BASE = 0x10000000, IP = BASE + 16 * CUW_PAGE_SIZE, SECOND = 263 };
 	struct cuw_region regions[17], *r = &regions[16];
 	struct cuw_row row = { .cfa = 16, .ra = -8 };
 	struct fixture {
 		struct cuw_table_hdr h;
 		uint32_t dir[3];
-		uint8_t stream[SECOND + 9];
+		uint8_t stream[SECOND + 8];
 		struct cuw_cde cdes[4];
 		uint8_t data[12 + 48 * 3];
 	} table = {
@@ -84,16 +85,20 @@ static int boundaries(void)
 		       .fre_data_off = offsetof(struct fixture, data) },
 		.dir = { 0, SECOND, sizeof(table.stream) },
 		.stream = {
-			/* 170 one-byte T0 entries, then a 3638-byte long hot
-			 * entry crossing the refill, warm (256), T0 (32), pad.
+			/* 170 one-byte entries, a 3638-byte escape crossing the
+			 * refill, then a 256-byte entry and a 32-byte entry.
 			 */
-			[255] = 0xed, 0x53, 0x82, 0xff, 0x20, 0xf1, 0xf0,
-			/* T0 (16), T0 (48), gap (16), STOP (16), pad. */
-			[SECOND] = 0xf0, 0x21, 0x3f, 0x0c, 0xef, 0x00, 0xff, 0xff, 0xfe,
+			[255] = 0xee, 0x53, 0x00, 0x20, 0xf8, 0x0f, 0x12, 0x0f,
+			/* Hot (16), hot (48), gap (16), STOP (16). */
+			[SECOND] = 0xf0, 0x21, 0x3f, 0xfc, 0x0e, 0xf0, 0xff, 0xef,
 		},
-		.cdes = { { 0, 1, 0, CUW_CDE_F_SIGNAL_FRAME },
-			  { 3, 2, 0, CUW_CDE_F_SIGNAL_FRAME }, { 9, 1, 0, 0 },
-			  { 12, 48, 0, 0 } },
+		.cdes = {
+			{ .in = { .cfa = 8, .ra = -8,
+				  .flags = CUW_CDE_F_SIGNAL_FRAME | CUW_CDE_F_INLINE } },
+			{ .fre_off = 3, .nr_fres = 2, .flags = CUW_CDE_F_SIGNAL_FRAME },
+			{ .fre_off = 9, .nr_fres = 1 },
+			{ .fre_off = 12, .nr_fres = 48 },
+		},
 		.data = { 0, 0, 1, 0, 0, 1, 1, 0, 3, 0, 0, 4 },
 	};
 	struct cuw_reg_table_req t = {
@@ -208,6 +213,95 @@ static int boundaries(void)
 	q.flags = 1;
 	saved.fp = 0;
 	CHECK(!expect(IP + 31, 0, 0));
+	return 0;
+}
+
+/* Prefix the same stream with 170 one-byte chunks to force buffered reads.
+ * The first entry in the suffix then straddles the 256-byte refill.
+ */
+static int table_tiers(int buffered)
+{
+	enum { BASE = 0x20000000, PREFIX = 255, LAST = 0x1ab };
+	static const uint8_t suffix[] = {
+		/* 64@0, 64@16, 1024@16, 16 NONE, 256@0x1ab, 1025@0, 1@0, pad */
+		0xf3, 0x70, 0x1f, 0xb0, 0xff, 0x01, 0xfc, 0xfd,
+		0x1f, 0xba, 0x4e, 0x00, 0x00, 0x00, 0x00, 0xf0,
+	};
+	static const struct {
+		unsigned int bytes, pc;
+	} cuts[] = {
+		{ 1, 0 }, { 3, 64 }, { 5, 128 }, { 6, 1152 },
+		{ 9, 1168 }, { 13, 1424 }, { 15, 2449 },
+	};
+	unsigned int prefix = buffered ? PREFIX : 0, stream_size = prefix + sizeof(suffix);
+	uintptr_t pc = BASE + (buffered ? 170 : 0);
+	struct fixture {
+		struct cuw_table_hdr h;
+		uint32_t dir[2];
+		uint8_t stream[PREFIX + sizeof(suffix)];
+		struct cuw_cde cdes[LAST + 1];
+	} table = {
+		.h = { .magic = CUW_TABLE_MAGIC, .version = CUW_TABLE_VERSION,
+		       .arch = CUW_ARCH_X86_64, .total_size = sizeof(table),
+		       .code_end = pc - BASE + 2450, .nr_pages = 1,
+		       .page_dir_off = offsetof(struct fixture, dir),
+		       .chunk_stream_size = stream_size,
+		       .chunk_stream_off = offsetof(struct fixture, stream),
+		       .nr_cdes = LAST + 1, .cdes_off = offsetof(struct fixture, cdes),
+		       .fre_data_off = sizeof(table) },
+		.dir = { 0, stream_size },
+	};
+	struct cuw_reg_table_req t = {
+		.code_base = BASE, .code_size = CUW_PAGE_SIZE,
+		.table_addr = (uintptr_t)&table, .table_size = sizeof(table),
+	};
+	struct cuw_cde *c = table.cdes;
+
+	memcpy(table.stream + prefix, suffix, sizeof(suffix));
+	for (int i = 0; i <= LAST; i++)
+		c[i].flags = CUW_CDE_F_INLINE;
+	c[0].in.cfa = 8;
+	c[0].in.ra = -8;
+	c[16].in.cfa = 24;
+	c[16].in.ra = -16;
+	c[16].in.rule_bits = CUW_RULE_HAS_RA_OFF;
+	c[LAST].in.cfa = -8;
+	c[LAST].in.ra = -8;
+	c[LAST].in.fp = -16;
+	c[LAST].in.rule_bits = CUW_CFA_REG_FP | CUW_RULE_HAS_FP_OFF;
+	table.h.magic = 0x33575543;
+	CHECK(ioctl(fd, CUW_IOC_REG_TABLE, &t) < 0 && errno == EINVAL);
+	table.h.magic = CUW_TABLE_MAGIC;
+	table.h.version = 3;
+	CHECK(ioctl(fd, CUW_IOC_REG_TABLE, &t) < 0 && errno == EINVAL);
+	table.h.version = CUW_TABLE_VERSION;
+	CHECK(!ioctl(fd, CUW_IOC_REG_TABLE, &t));
+	for (unsigned int i = 0; i < ARRAY_SIZE(cuts); i++) {
+		table.dir[1] = prefix + cuts[i].bytes;
+		CHECK(!expect(pc + cuts[i].pc, 0, 0));
+	}
+	table.dir[1] = stream_size;
+	c[0].in.rule_bits = 2;
+	CHECK(!expect(pc, 0, 0));
+	c[0].in.rule_bits = 0x80;
+	CHECK(!expect(pc, 0, 0));
+	c[0].in.rule_bits = 0;
+	c[0].in.reserved = 1;
+	CHECK(!expect(pc, 0, 0));
+	c[0].in.reserved = 0;
+	CHECK(!expect(pc, stack[0], CUW_USED_TABLE));
+	CHECK(!expect(pc + 63, stack[0], CUW_USED_TABLE));
+	CHECK(!expect(pc + 64, stack[1], CUW_USED_TABLE));
+	CHECK(!expect(pc + 128, stack[1], CUW_USED_TABLE));
+	CHECK(!expect(pc + 1151, stack[1], CUW_USED_TABLE));
+	CHECK(!expect(pc + 1152, 0, 0));
+	saved.fp = (uintptr_t)&stack[5];
+	CHECK(!expect(pc + 1168, stack[3], CUW_USED_TABLE));
+	CHECK(!expect(pc + 1423, stack[3], CUW_USED_TABLE));
+	saved.fp = 0;
+	CHECK(!expect(pc + 1424, stack[0], CUW_USED_TABLE));
+	CHECK(!expect(pc + 2449, stack[0], CUW_USED_TABLE));
+	CHECK(!ioctl(fd, CUW_IOC_UNREG_TABLE, &(struct cuw_unreg_req){ .id = t.id }));
 	return 0;
 }
 
@@ -426,11 +520,13 @@ int main(void)
 	fd = open(CUW_DEVICE_PATH, O_RDWR | O_CLOEXEC);
 	CHECK(fd >= 0);
 	CHECK(!boundaries());
+	CHECK(!table_tiers(0));
+	CHECK(!table_tiers(1));
 	CHECK(!jit_lookback());
 	CHECK(!jit_cache());
 	CHECK(!runtime());
 	CHECK(!modules());
 	close(fd);
-	puts("PASS CUW3 page boundaries, STOP vs FP fallback, VM, JIT overlap and refresh");
+	puts("PASS CUW4 page boundaries, STOP vs FP fallback, VM, JIT overlap and refresh");
 	return 0;
 }

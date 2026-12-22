@@ -12,7 +12,7 @@ int main(int argc, char **argv)
 	FILE *out;
 
 	if (argc != 3) {
-		fprintf(stderr, "usage: cuw_convert INPUT OUTPUT.cuw3\n");
+		fprintf(stderr, "usage: cuw_convert INPUT OUTPUT.cuw4\n");
 		return 2;
 	}
 	p = file_bytes(argv[1], &size);
@@ -38,7 +38,7 @@ int main(int argc, char **argv)
 		perror(argv[2]);
 		return 1;
 	}
-	printf("%s=%zu CUW3=%u %s=%u skipped=%u nr_pages=%u stream_bytes=%u ",
+	printf("%s=%zu CUW4=%u %s=%u skipped=%u nr_pages=%u stream_bytes=%u ",
 	       pe ? ".pdata+.xdata" : ".eh_frame", c.source_bytes,
 	       c.table->total_size, pe ? "functions" : "FDEs", c.functions,
 	       c.skipped, c.table->nr_pages, c.table->chunk_stream_size);

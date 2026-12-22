@@ -7,11 +7,12 @@ runtime/profiler prototype built on top of Linux's deferred user-space unwinding
 infrastructure (`kernel/unwind/deferred.c`, `CONFIG_UNWIND_USER=y`).
 
 It demonstrates:
-1. **Compact Unwind Table (`CUW3`)** uses a 4 KiB page directory and a
+1. **Compact Unwind Table (`CUW4`)** uses a 4 KiB page directory and a
    nibble-packed stream of chunk lengths and descriptor indices. The kernel
-   scans one page's stream and the selected descriptor's frame rows.
+   scans one page's stream and reads an 8-byte descriptor. Common single
+   rules fit entirely in the descriptor.
 2. **DWARF (`.eh_frame`) and PE (`.pdata`/`.xdata`) Conversion**: Userland conversion
-   of unmodified ELF binaries and Wine PE modules into `CUW3` tables with two-round dynamic
+   of unmodified ELF binaries and Wine PE modules into `CUW4` tables with two-round dynamic
    programming and CDE deduplication.
 3. **Stack switches** use bounded interpreter bytecode for signal restorers,
    Wine dispatchers, Go goroutines and fibers.
@@ -36,7 +37,7 @@ It demonstrates:
 +-------------------------------------------------------------------+
 | Unmodified Target Process (C/C++, HotSpot JVM, .NET RyuJIT, Wine) |
 |  [Reentrancy-safe ptrace-injected -nostdlib agent thread]         |
-|   - Scans /proc/self/maps -> converts .eh_frame/.pdata -> CUW3    |
+|   - Scans /proc/self/maps -> converts .eh_frame/.pdata -> CUW4    |
 |   - Registers sigaltstack & Wine PE/Unix stack-switch programs    |
 |   - Maintains NibbleMap, block_head and meta_index for JIT code   |
 |   - Writes trace_marker and polls trace_pipe + inotify            |
@@ -46,13 +47,13 @@ It demonstrates:
 +-------------------------------------------------------------------+
 | Out-of-Tree DKMS Kernel Module: compact_unwind.ko                 |
 |  - Per-mm unwind registry (rhashtable/xarray + mmu_notifier)      |
-|    * CUW3 tables (copied header, user-mapped sections)            |
+|    * CUW4 tables (copied header, user-mapped sections)            |
 |    * Stack-switch programs (sigaltstack, Wine, Go, fibers)       |
 |    * JIT NibbleMap regions (user-space native mmap, zero GC)      |
 |  - Core unwinder engine: cuw_unwind_current(entries, max_entries) |
 |    1. Check stack-switch programs for ip in [ip_start, ip_end)    |
 |    2. Check JIT NibbleMap regions (O(1) method-start lookup)      |
-|    3. Check CUW3 tables (page directory -> chunk -> CDE or STOP)  |
+|    3. Check CUW4 tables (page directory -> chunk -> CDE or STOP)  |
 |    4. Fallback to frame-pointer unwinding if enabled              |
 |  - Wiring:                                                        |
 |    * BPF kfunc: bpf_cuw_unwind_user(u64 *buf, u32 buf__sz)        |
@@ -94,10 +95,10 @@ the operator.
 
 ## 3. Binary Formats (`include/uapi/compact_unwind.h`)
 
-### 3.1 `CUW3` Compact Unwind Table
+### 3.1 `CUW4` Compact Unwind Table
 
 The 48-byte `struct cuw_table_hdr` identifies the format with magic
-`0x33575543` and version 3. It records the architecture, total byte size,
+`0x34575543` and version 4. It records the architecture, total byte size,
 section sizes or counts, and byte offsets from the start of the table.
 The table covers `[0, code_end)` relative to the registered `code_base`.
 The exclusive `u32 code_end` must be positive and fit within `code_size`.
@@ -106,7 +107,7 @@ The exclusive `u32 code_end` must be positive and fit within `code_size`.
 | --- | --- | --- |
 | Page directory | `u32 page_dir[nr_pages + 1]` at 4-byte aligned `page_dir_off` | Byte offsets relative to `chunk_stream_off` |
 | Chunk stream | `chunk_stream_size` bytes at `chunk_stream_off` | One byte-aligned stream per 4 KiB code page |
-| CDEs | 8 bytes each at 4-byte aligned `cdes_off` | `u32 fre_off`, `u16 nr_fres`, `u8 fre_type`, `u8 flags` |
+| CDEs | 8 bytes each at 4-byte aligned `cdes_off` | A single inline rule or a reference to frame rows |
 | Frame row entries (FREs) | `fre_data_size` bytes at `fre_data_off` | Chunk-relative address, rule byte, CFA offset and optional RA and FP offsets |
 
 The page size is fixed at 4096 bytes regardless of the host page size.
@@ -120,16 +121,19 @@ code bytes and row offsets must fit in one byte. Two rounds of integer
 dynamic programming minimize the estimated stream cost plus each sequence's
 share of its CDE and FRE bytes. The first round uses occurrence counts.
 The second uses the counts and frequency ranks of the selected sequences.
-After each round, unprofitable sequences drop out. Single rows remain
-available throughout and provide a fallback if mining runs out of memory.
+Both rounds price each span at 3, 4, 5, 6 or 8 nibbles using its current
+rank and length. Single rows form the baseline dictionary. After each
+round the converter drops multi-row sequences whose stream savings over
+individual rows fail to cover their dictionary cost. Single rows also
+provide a fallback if mining runs out of memory.
 
 The converter splits every chunk at page boundaries, preserving all gaps
 and stops. A split inside a rule repeats that rule at offset zero on the
 next page. A rule starting exactly at the boundary takes effect immediately.
 The converter rebases subsequent rows to the new chunk start, deduplicates
 the resulting descriptors, then assigns indices in descending reference
-count order. Ties keep first encounter order. The 16 and 256 most frequent
-descriptors therefore fit the hot and warm index fields, respectively.
+count order. Ties keep first encounter order. The first 16, 256 and 4096
+descriptors fit the 4-, 8- and 12-bit index fields, respectively.
 
 #### Chunk encoding
 
@@ -141,15 +145,35 @@ uses the first matching entry type. Lengths are in code bytes.
 
 | First nibble | Bits | Fields | Length | Index |
 | --- | ---: | --- | --- | --- |
-| `0x0–0x7` | 12 | `0` (1 bit), length minus one (7 bits), index (4 bits) | 1–128 | 0–15 |
-| `0xC` | 12 | `C`, length minus one (8 bits) | 1–256 | NONE |
+| `0xC` | 8 | `C`, length minus one (4 bits) | 1–16 | NONE |
+| `0x0–0x3` | 12 | `00` (2 bits), length minus one (6 bits), index (4 bits) | 1–64 | 0–15 |
+| `0x4–0x7` | 16 | `01` (2 bits), length minus one (6 bits), index (8 bits) | 1–64 | 0–255 |
 | `0x8–0xB` | 20 | `10` (2 bits), length minus one (10 bits), index (8 bits) | 1–1024 | 0–255 |
-| `0xD` | 20 | `D`, length minus one (12 bits), index (4 bits) | 1–4096 | 0–15 |
+| `0xD` | 24 | `D`, length minus one (8 bits), index (12 bits) | 1–256 | 0–4095 |
 | `0xE` | 32 | `E`, length minus one (12 bits), index (16 bits) | 1–4096 | Any, including STOP and NONE |
 | `0xF` | 4 | End-of-page pad, only in the last high nibble after an odd nibble count | — | — |
 
-For example, a page containing one 4096-byte chunk with index zero uses
-nibbles `D F F F 0` followed by pad `F`, stored as bytes `FD FF F0`.
+For example, a 16-byte gap followed by a 64-byte chunk at index zero
+uses nibbles `C F 3 F 0` and a final pad `F`, stored as `FC F3 F0`.
+A single full page at index zero uses the escape `FE FF 00 00`.
+
+#### Chunk descriptor entries
+
+Both layouts of `struct cuw_cde` have 4-byte alignment and store `flags`
+at byte 7. Bit 7 of that byte selects the layout.
+
+| `CUW_CDE_F_INLINE` | Fields in byte order | Rule coverage |
+| --- | --- | --- |
+| Clear | `u32 fre_off`, `u16 nr_fres`, `u8 fre_type`, `u8 flags` | One or more rows starting at byte `fre_off` of `fre_data` |
+| Set | `s16 cfa`, `s16 fp`, `s8 ra`, `u8 rule_bits`, `u8 reserved`, `u8 flags` | One rule from offset zero through the end of the chunk |
+
+The converter inlines a single row when the CFA and any saved FP offset
+fit signed 16 bits and the RA offset fits signed 8 bits. Inline offsets
+are unscaled byte counts. The converter uses the usual FRE rule bits,
+sets the width bits to zero, stores the default RA as `-8` and clears
+unused FP and reserved bytes. It deduplicates the complete 8-byte value.
+Inline rules consume no FRE bytes, so `fre_data_size` may be zero.
+Multi-row chunks and single rows outside those ranges use the first layout.
 
 #### Lookup
 
@@ -164,13 +188,18 @@ truncated entry, overlong chunk or pad before the target yields a miss.
 - `CUW_CDE_STOP` (`0xFFFE`) represents an undefined return address, including
   `DW_CFA_undefined(RA)`. The walk ends at that frame even with FP fallback enabled.
 - `CUW_CDE_NONE` (`0xFFFF`) represents a gap or unsupported rule and allows FP fallback.
-- Indices below `nr_cdes` (at most 65,534 descriptors) select an FRE sequence.
-  The address field occupies 1, 2 or 4 bytes according to `fre_type`. The rule
+- Indices below `nr_cdes` (at most 65,534 descriptors) select a CDE.
+  The kernel reads it once. Inline lookup rejects an invalid CFA register,
+  bit 7 of `rule_bits` or a nonzero reserved byte. Otherwise it returns the
+  rule immediately, avoiding a user-memory read and the FRE scan.
+- For out-of-line rules, each FRE starts with a chunk-relative address
+  occupying 1, 2 or 4 bytes according to `fre_type`. The rule
   byte selects SP or FP, optional RA and FP fields, a register RA, and signed
   offsets in 1 or 2 bytes scaled by eight or 4 unscaled bytes.
 
-The 1021-bucket rule cache stores decoded rules. STOP returns directly.
-The agent stores converted tables under `/tmp/cuw-cache/v5-*.cuw3` and
+The two-way rule cache has 4096 sets and stores decoded rules, stops and
+known gaps. Malformed entries produce uncached misses.
+The agent stores converted tables under `/tmp/cuw-cache/v6-*.cuw4` and
 registers `code_end` as the code size. Earlier cache entries are ignored.
 
 ### 3.2 `CUW_JIT_NIBBLEMAP` (Non-Binary-Search, Zero GC Barrier)
@@ -240,15 +269,15 @@ compact-unwind/
 │   ├── Makefile             # Out-of-tree Kbuild Makefile
 │   ├── cuw_main.c           # Module init/exit, /dev/compact_unwind, ftrace hook
 │   ├── cuw_registry.c       # Per-mm registry, ioctl handlers, mmu_notifier
-│   ├── cuw_unwind.c         # Core unwinder (CUW3, NibbleMap, stack-switch, FP)
+│   ├── cuw_unwind.c         # Core unwinder (CUW4, NibbleMap, stack-switch, FP)
 │   ├── cuw_kfunc.c          # BTF kfunc registration (KF_SLEEPABLE)
 │   └── cuw_internal.h
 ├── bpf/
 │   └── cuw_deferred.bpf.c   # BPF perf_event + bpf_task_work + kfunc demo profiler
 ├── user/
-│   ├── cuw_dwarf.c          # .eh_frame DWARF -> CUW3 rows
-│   ├── cuw_pe.c             # PE .pdata/.xdata -> CUW3 converter (for Wine)
-│   ├── cuw_table.c          # Shared chunk deduplication and CUW3 page directory
+│   ├── cuw_dwarf.c          # .eh_frame DWARF -> CUW4 rows
+│   ├── cuw_pe.c             # PE .pdata/.xdata -> CUW4 converter (for Wine)
+│   ├── cuw_table.c          # Shared chunk deduplication and CUW4 page directory
 │   ├── cuw_convert.h
 │   ├── cuw_convert_cli.c    # Standalone converter & stats CLI
 │   ├── cuw_agent.c          # -nostdlib reentrancy-safe injected runtime agent

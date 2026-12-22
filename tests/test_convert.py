@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: GPL-2.0-only
-"""Independent CUW3 reader and deterministic ELF64 / PE32+ fixtures."""
+"""Independent CUW4 reader and deterministic ELF64 / PE32+ fixtures."""
 import pathlib
 import struct
 import subprocess
@@ -9,6 +9,7 @@ import tempfile
 pack = struct.pack
 unpack = struct.unpack_from
 STOP, NONE = 0xfffe, 0xffff
+INLINE = 1 << 7
 PAGE = 1 << 12
 
 
@@ -51,7 +52,7 @@ def elf(start=4096, length=64, program=None, extra=()):
     struct.pack_into("<IIQQQQ", b, 192, 1, 3, 0, 0, 320, len(names))
     cie = (bytes(4) + b"\x01zPLRS\0" + bytes.fromhex(
         "01 78 10 07 9b 00 00 00 00 1b 1b 0c 07 08 90 01"))
-    frame = pack("<I", len(cie)) + cie
+    frame = bytearray(pack("<I", len(cie)) + cie)
     # Push, remember, establish RBP, restore, breg7+24, undefined RA, restore RA.
     if program is None:
         program = bytes.fromhex(
@@ -82,21 +83,25 @@ def page_chunks(stream, length):
 
     while cur < length:
         tag = take(1)
-        if tag < 8:
+        if tag < 4:
             size, idx = tag*16 + take(1) + 1, take(1)
+        elif tag < 8:
+            size, idx = (tag-4)*16 + take(1) + 1, take(2)
+            assert idx >= 16
         elif tag < 12:
             size, idx = (tag-8)*256 + take(2) + 1, take(2)
-            assert size > 128 or idx >= 16
+            assert size > 64
         elif tag == 12:
-            size, idx = take(2) + 1, NONE
+            size, idx = take(1) + 1, NONE
         elif tag == 13:
-            size, idx = take(3) + 1, take(1)
-            assert size > 1024
+            size, idx = take(2) + 1, take(3)
+            assert idx >= 256
         else:
             assert tag == 14
             size, idx = take(3) + 1, take(4)
-            assert idx >= 16 and (idx >= 256 or size > 1024)
-            assert idx != NONE or size > 256
+            assert idx >= 256 or size > 1024
+            assert idx >= 4096 or size > 256
+            assert idx != NONE or size > 16
         assert cur + size <= length
         yield cur, idx
         cur += size
@@ -108,7 +113,7 @@ def page_chunks(stream, length):
 def decode(blob):
     magic, version, arch, limit, total, n, a, count, c, size, data, pages, directory = unpack(
         "<IHH10I", blob)
-    assert (magic, version, arch) == (0x33575543, 3, 1)
+    assert (magic, version, arch) == (0x34575543, 4, 1)
     assert pages == (limit + PAGE - 1) // PAGE and pages and n and count <= STOP
     assert directory == 48 and a == directory + 4*(pages+1)
     assert c == ((a + n + 3) & ~3) and data == c + 8*count
@@ -135,6 +140,12 @@ def decode(blob):
             continue
         assert idx < count
         offset, nr, kind, flags = unpack("<IHBB", blob, c + idx*8)
+        if flags & INLINE:
+            cfa, fp, ra, rule, reserved = unpack("<hhbBB", blob, c + idx*8)
+            assert not reserved and not rule & 0xf0 and (rule & 3) < 2
+            assert bool(rule & 4) == (ra != -8) and (rule & 8 or fp == 0)
+            rules[pc] = (rule & 3, cfa, ra, fp if rule & 8 else None, flags & ~INLINE)
+            continue
         pos = data + offset
         assert nr and kind <= 2
         prev = -1
@@ -153,6 +164,9 @@ def decode(blob):
             cfa, *args = [v * (8 if width < 2 else 1) for v in fields]
             ra = args.pop(0) if rule & 4 else -8
             fp = args[0] if rule & 8 else None
+            if nr == 1:
+                assert (not -32768 <= cfa <= 32767 or not -128 <= ra <= 127 or
+                        (fp is not None and not -32768 <= fp <= 32767))
             rules[pc+off] = (rule & 3, cfa, ra, fp, flags)
     return chunks, rules
 
@@ -244,12 +258,31 @@ def main():
         # Unsupported RA rules still allow fallback.
         chunks, r = convert(elf(program=bytes.fromhex("41 08 10 41 d0")))
         assert r[4097] == NONE and r[4098] == r[4096]
-        # Golden bytes for T0, warm, short NONE, long hot, full and pad.
+        # Raw signed offsets, signal flag and the first values that spill.
+        for code, expected, inline in [
+                ("0e ff ff 01 86 80 20 90 10", (0, 32767, -128, -32768, 1), True),
+                ("0e 80 80 02", (0, 32768, -8, None, 1), False),
+                ("0e 80 80 04", (0, 65536, -8, None, 1), False),
+                ("86 81 20", (0, 8, -8, -32776, 1), False),
+                ("90 11", (0, 8, -136, None, 1), False)]:
+            chunks, r = convert(elf(0, 2*PAGE, bytes.fromhex(code)))
+            assert chunks == [(0, 0), (PAGE, 0)] and r[0] == r[PAGE] == expected
+            blob = dst.read_bytes()
+            count, c, size = unpack("<III", blob, 24)
+            assert count == 1 and (size == 0) == inline
+            assert bool(blob[c+7] & INLINE) == inline
+            if not inline:
+                assert unpack("<H", blob, c+4) == (1,)
+
+        # Golden bytes for length thresholds, short/long NONE, STOP and pad.
         for start, length, code, expected in [
-                (0, 128, b"", "f7 f0"),
+                (0, 64, b"", "f3 f0"),
+                (0, 65, b"", "48 00 f0"),
                 (0, 1024, b"", "fb 0f f0"),
-                (256, 1, b"", "fc 0f 00"),
-                (0, PAGE, b"", "fd ff f0"),
+                (0, 1025, b"", "4e 00 00 00"),
+                (16, 1, b"", "fc 00 f0"),
+                (17, 1, b"", "0e 01 ff ff 00 f0"),
+                (0, PAGE, b"", "fe ff 00 00"),
                 (0, PAGE, bytes.fromhex("07 10"), "fe ff ff ef")]:
             convert(elf(start, length, code))
             blob = dst.read_bytes()
@@ -268,13 +301,26 @@ def main():
         assert [r[i][1] for i in range(257)] == list(range(128, 385))
         assert r[256] == r[257] == r[258]
 
+        # Index 16 uses four nibbles. Index 4095 fits six nibbles up to
+        # 256 bytes, then spills. Index 4096 always needs a full escape.
+        for length in (256, 257):
+            extra = [(i, 1, cfa(i)) for i in range(1, 4095)]
+            extra += [(PAGE, length, cfa(4095)), (PAGE+length, 1, cfa(4096))]
+            chunks, r = convert(elf(0, 1, cfa(0), extra))
+            assert [idx for _, idx in chunks] == [*range(4095), NONE, 4095, 4096]
+            blob = dst.read_bytes()
+            n, a = unpack("<II", blob, 16)
+            assert blob[a+24:a+26] == bytes.fromhex("04 01")
+            tail = "fd ff ff" if length == 256 else "1e 00 f0 ff"
+            assert blob[a:a+n].endswith(bytes.fromhex(tail + " 0e 00 01 00"))
+
         for f in (exe, *sys.argv[2:]):
             convert(pathlib.Path(f).read_bytes())
         for data in [elf()[:530], pe()[:1024], b"", b"MZ", b"\x7fELF"]:
             src.write_bytes(data)
             rc = subprocess.run([exe, src, dst], stderr=subprocess.DEVNULL).returncode
             assert rc == 1, rc
-    print("PASS CUW3 structure, DWARF, PE, malformed inputs")
+    print("PASS CUW4 structure, DWARF, PE, malformed inputs")
 
 
 if __name__ == "__main__":

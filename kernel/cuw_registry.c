@@ -413,6 +413,7 @@ static bool cuw_user_span(u64 addr, u64 size)
 	return size && addr < TASK_SIZE && size <= TASK_SIZE - addr;
 }
 
+/* All-inline tables can end at fre_data_off with zero FRE bytes. */
 static int cuw_validate_hdr(const struct cuw_table_hdr *h, u32 size)
 {
 	if (h->magic != CUW_TABLE_MAGIC || h->version != CUW_TABLE_VERSION ||

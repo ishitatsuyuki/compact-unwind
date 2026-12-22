@@ -371,7 +371,7 @@ static void make_cache_path(char *out, size_t cap, int pe, const struct elf_imag
 	uint64_t hash = 14695981039346656037ULL;
 	int bid_len;
 
-	pos = append_str(out, cap, pos, "/tmp/cuw-cache/v5-");
+	pos = append_str(out, cap, pos, "/tmp/cuw-cache/v6-");
 	if (!pe && elf) {
 		bid_len = elf_build_id(elf, bid, sizeof(bid));
 		if (bid_len > 0) {
@@ -382,7 +382,7 @@ static void make_cache_path(char *out, size_t cap, int pe, const struct elf_imag
 				out[pos++] = hex_digit(bid[i] & 0xf);
 			}
 			out[pos] = 0;
-			append_str(out, cap, pos, ".cuw3");
+			append_str(out, cap, pos, ".cuw4");
 			return;
 		}
 	}
@@ -390,7 +390,7 @@ static void make_cache_path(char *out, size_t cap, int pe, const struct elf_imag
 		hash = (hash ^ file[i]) * 1099511628211ULL;
 	pos = append_str(out, cap, pos, pe ? "pe-" : "file-");
 	pos = append_hex_u64(out, cap, pos, hash);
-	append_str(out, cap, pos, ".cuw3");
+	append_str(out, cap, pos, ".cuw4");
 }
 
 static uint8_t *cache_store_and_map(const char *cache_path, const void *table, size_t size,
@@ -407,7 +407,7 @@ static uint8_t *cache_store_and_map(const char *cache_path, const void *table, s
 	pos = append_hex_u64(tmp_path, sizeof(tmp_path), pos, (uint64_t)pid);
 	pos = append_str(tmp_path, sizeof(tmp_path), pos, "-");
 	pos = append_hex_u64(tmp_path, sizeof(tmp_path), pos, seq);
-	append_str(tmp_path, sizeof(tmp_path), pos, ".cuw3");
+	append_str(tmp_path, sizeof(tmp_path), pos, ".cuw4");
 
 	/* O_WRONLY | O_CREAT | O_EXCL = 0x1 | 0x40 | 0x80 = 0xc1 */
 	fd = raw_open_mode(tmp_path, 0xc1, 0644);
