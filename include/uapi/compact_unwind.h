@@ -42,7 +42,6 @@ typedef int64_t  __s64;
 
 /* CDE flags */
 #define CUW_CDE_F_SIGNAL_FRAME  (1U << 0)
-#define CUW_CDE_F_STACK_SWITCH  (1U << 1)
 #define CUW_CDE_F_LEAF_RA_REG   (1U << 2)
 
 /*
@@ -56,7 +55,6 @@ typedef int64_t  __s64;
  */
 #define CUW_CFA_REG_SP          0U
 #define CUW_CFA_REG_FP          1U
-#define CUW_CFA_REG_SWITCH      2U
 #define CUW_CFA_REG_INVALID     3U
 
 #define CUW_RULE_CFA_REG_MASK   0x03U
@@ -91,7 +89,7 @@ struct cuw_table_hdr {
 	__u32 magic;
 	__u16 version;
 	__u16 arch;
-	__u32 flags;
+	__u32 reserved0;
 	__u32 total_size;
 	__u32 nr_addr_chunks;
 	__u32 addr_chunks_off;
@@ -126,54 +124,14 @@ struct cuw_cde {
 };
 
 /* =========================================================================
- * Stack-Switch Descriptors (sigaltstack, Wine PE/Unix, future Go/ARM64 DBT)
- * ========================================================================= */
-
-enum cuw_switch_kind {
-	CUW_SWITCH_SIGALTSTACK = 1,
-	CUW_SWITCH_WINE_UNIX   = 2,
-	CUW_SWITCH_GO_STACK    = 3, /* Go g0 <-> goroutine gobuf */
-	CUW_SWITCH_ARM64_DBT   = 4, /* Reserved for ARM64 DBT trampolines */
-	CUW_SWITCH_COROUTINE   = 5, /* User-space coroutines / ucontext_t / green threads */
-};
-
-enum cuw_switch_base_src {
-	CUW_BASE_SP       = 0, /* base = state->sp + base_off */
-	CUW_BASE_FP       = 1, /* base = state->fp + base_off */
-	CUW_BASE_TLS_FS   = 2, /* base = task fsbase + base_off (x86_64 TLS) */
-	CUW_BASE_TLS_GS   = 3, /* base = task gsbase + base_off (Wine TEB / GS) */
-	CUW_BASE_ABS_ADDR = 4, /* base = abs_addr + base_off */
-};
-
-#define CUW_SWITCH_F_DEREF1     (1U << 0) /* base = *(u64 *)base + deref1_off */
-#define CUW_SWITCH_F_DEREF2     (1U << 1) /* base = *(u64 *)base + deref2_off */
-#define CUW_SWITCH_F_HAS_FP     (1U << 2) /* restore fp from *(base + fp_off) */
-#define CUW_SWITCH_F_SIGNAL     (1U << 3) /* marks signal-frame transition */
-
-struct cuw_stack_switch_desc {
-	__u64 ip_start;
-	__u64 ip_end;
-	__u64 abs_addr;   /* used only when base_src == CUW_BASE_ABS_ADDR */
-	__u32 kind;       /* enum cuw_switch_kind */
-	__u32 flags;      /* CUW_SWITCH_F_* */
-	__u32 base_src;   /* enum cuw_switch_base_src */
-	__s32 base_off;
-	__s32 deref1_off;
-	__s32 deref2_off;
-	__s32 ip_off;
-	__s32 sp_off;
-	__s32 fp_off;
-	__u32 id;         /* out: assigned descriptor id (or in for unreg) */
-};
-
-/* =========================================================================
  * JIT NibbleMap Metadata Region (Non-Binary-Search, Zero GC Load Barrier)
- * ========================================================================= */
-
-#define CUW_JIT_META_SLOT_TABLE   0U /* meta_index[bucket] -> inline rule or meta_arena offset */
-#define CUW_JIT_META_INLINE_HDR   1U /* native header at method_start + inline_hdr_off */
+ */
 
 /*
+ * The first aligned u64 of meta_arena is jit_gen. A single writer sets
+ * CUW_JIT_UPDATING before changing published metadata and releases the
+ * next generation afterwards. Without a counter, rules are never cached.
+ *
  * meta_index[start_bucket] encoding (32-bit u32):
  *   If bit 31 (CUW_JIT_META_INLINE_BIT) == 1:
  *     Fast-path inline unwind rule (no extra memory dereference!):
@@ -190,6 +148,7 @@ struct cuw_stack_switch_desc {
  *   Value == 0:
  *     No metadata registered for this bucket.
  */
+#define CUW_JIT_UPDATING                (1ULL << 63)
 #define CUW_JIT_META_INLINE_BIT         (1U << 31)
 #define CUW_JIT_INLINE_USE_FP           (1U << 30)
 #define CUW_JIT_INLINE_HAS_FP           (1U << 29)
@@ -234,12 +193,8 @@ struct cuw_jit_region_desc {
 	__u64 meta_arena_size;
 	__u32 bucket_shift;    /* default 5 (32-byte buckets) */
 	__u32 sub_shift;       /* default 1 (2-byte alignment inside bucket) */
-	__u32 meta_mode;       /* CUW_JIT_META_SLOT_TABLE or CUW_JIT_META_INLINE_HDR */
 	__u32 max_scan_words;  /* max 64-bit nibble words to scan backwards (default 128) */
-	__s32 inline_hdr_off;  /* for CUW_JIT_META_INLINE_HDR */
-	__u32 flags;
 	__u32 id;              /* out: assigned region id */
-	__u32 reserved;
 };
 
 /* =========================================================================
@@ -249,7 +204,7 @@ struct cuw_jit_region_desc {
  * linked lists, Lua CallInfo lists, Ruby YARV contiguous CFP arrays, PHP
  * Zend execute_data, etc.) to be walked safely in kernel faultable context
  * without hardcoding per-interpreter C code in the kernel.
- * ========================================================================= */
+ */
 
 #define CUW_INTERP_MAX_INSNS    64U
 #define CUW_INTERP_MAX_STEPS    1024U
@@ -292,6 +247,9 @@ enum cuw_bc_op {
 	CUW_BC_MAX_OP,
 };
 
+/* SWITCH imm is zero for a saved return address, or this bit for an exact PC. */
+#define CUW_BC_SWITCH_EXACT_IP    (1U << 0)
+
 struct cuw_bc_insn {
 	__u8  op;
 	__u8  dst;
@@ -324,16 +282,14 @@ struct cuw_interp_desc {
 
 /* =========================================================================
  * IOCTL Interface (/dev/compact_unwind)
- * ========================================================================= */
+ */
 
 struct cuw_reg_table_req {
 	__u64 code_base;       /* runtime VA base that chunk start_off is relative to */
 	__u64 code_size;       /* VA span of executable mapping */
 	__u64 table_addr;      /* user VA of CUW1 table blob */
 	__u32 table_size;      /* byte size of CUW1 table blob */
-	__u32 flags;
 	__u32 id;              /* out: assigned table id */
-	__u32 reserved;
 };
 
 struct cuw_unreg_req {
@@ -360,8 +316,6 @@ struct cuw_unwind_self_req {
 #define CUW_IOC_MAGIC           'U'
 #define CUW_IOC_REG_TABLE       _IOWR(CUW_IOC_MAGIC, 1, struct cuw_reg_table_req)
 #define CUW_IOC_UNREG_TABLE     _IOW(CUW_IOC_MAGIC,  2, struct cuw_unreg_req)
-#define CUW_IOC_REG_SWITCH      _IOWR(CUW_IOC_MAGIC, 3, struct cuw_stack_switch_desc)
-#define CUW_IOC_UNREG_SWITCH    _IOW(CUW_IOC_MAGIC,  4, struct cuw_unreg_req)
 #define CUW_IOC_REG_JIT         _IOWR(CUW_IOC_MAGIC, 5, struct cuw_jit_region_desc)
 #define CUW_IOC_UNREG_JIT       _IOW(CUW_IOC_MAGIC,  6, struct cuw_unreg_req)
 #define CUW_IOC_UNWIND_SELF     _IOWR(CUW_IOC_MAGIC, 7, struct cuw_unwind_self_req)

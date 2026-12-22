@@ -25,8 +25,7 @@
 #define CUW_RC_USE_FP    BIT(0)
 #define CUW_RC_HAS_FP    BIT(1)
 #define CUW_RC_RA_IN_REG BIT(2)
-#define CUW_RC_IS_RET    BIT(3)
-#define CUW_RC_KIND_JIT  BIT(4)
+#define CUW_RC_SIGNAL    BIT(3)
 
 struct cuw_rule_cache_entry {
 	u32 seq;
@@ -37,7 +36,7 @@ struct cuw_rule_cache_entry {
 	s32 cfa;
 	s32 ra;
 	s32 fp;
-	u32 pad2;
+	u32 owner;
 };
 
 enum cuw_kind {
@@ -70,22 +69,20 @@ struct cuw_region {
 
 struct cuw_mm *cuw_current_mm(void);
 u64 cuw_mm_gen(struct cuw_mm *state);
-u64 cuw_mm_jit_gen(struct cuw_mm *state);
 struct cuw_rule_cache_entry *cuw_mm_cache(struct cuw_mm *state);
 u32 cuw_mm_nr_interps(struct cuw_mm *state);
 struct cuw_region *cuw_next_entry_interp(struct cuw_mm *state, unsigned long *index);
 struct cuw_region *cuw_lookup(struct cuw_mm *state, enum cuw_kind kind, u64 ip);
-struct cuw_region *cuw_lookup_frame(struct cuw_mm *state, u64 ip, bool allow_switch,
-				    struct cuw_region **cached_jit,
-				    struct cuw_region **cached_tbl,
-				    bool *need_put);
+struct cuw_region *cuw_lookup_native(struct cuw_mm *state, u64 ip,
+				     struct cuw_region **cached_jit,
+				     struct cuw_region **cached_tbl);
 void cuw_region_put(struct cuw_region *region);
 void cuw_registry_exit(void);
 long cuw_ioctl(struct file *file, unsigned int cmd, unsigned long arg);
 
 struct cuw_switch_out {
 	u64 ip, sp, fp;
-	bool switched;
+	bool switched, exact_ip;
 };
 
 int cuw_interp_validate(const struct cuw_interp_desc *d);

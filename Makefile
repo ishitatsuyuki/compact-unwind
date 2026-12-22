@@ -17,7 +17,7 @@ LIB := user/cuw_agent.so
 LINK := -Luser -l:cuw_agent.so -Wl,-rpath,'$$ORIGIN/../user'
 TOOLS := user/cuw_convert user/cuw_prof user/cuw_inject user/cuw_bpf_prof
 DEVICE_TESTS := tests/test_native_dwarf tests/test_sigaltstack tests/test_wine_switch \
-	tests/test_coroutine_switch tests/test_fcontext_switch tests/test_interp_array
+	tests/test_coroutine_switch tests/test_fcontext_switch tests/test_interp_array tests/test_boundaries
 TESTS := $(DEVICE_TESTS) tests/test_jit tests/test_inject_target
 RUNTIME_TESTS := tests/libcuwpy.so tests/test_lua_interp tests/cuw_napi.node \
 	tests/libcuwtest.so tests/.build/go_stack_test

@@ -5,7 +5,6 @@ package main
 #cgo CFLAGS: -I${SRCDIR}/../../include/uapi -I${SRCDIR}/../../user -I${SRCDIR}/..
 #cgo LDFLAGS: -L${SRCDIR}/../../user -l:cuw_agent.so -Wl,-rpath,${SRCDIR}/../../user
 #include <fcntl.h>
-#include <limits.h>
 #include <sys/ioctl.h>
 #include <unistd.h>
 #include "test_common.h"
@@ -19,13 +18,19 @@ __attribute__((noinline))
 static int go_capture(struct layout *l, struct cuw_unwind_self_req *q)
 {
 	uintptr_t g0, m, curg, sched, sp;
-	intptr_t delta;
 	int fd, rc = prepare();
-	struct cuw_stack_switch_desc d = {
-		.kind = CUW_SWITCH_GO_STACK, .ip_start = l->start, .ip_end = l->end,
-		.base_src = CUW_BASE_TLS_FS, .base_off = -8,
-		.flags = CUW_SWITCH_F_DEREF1 | CUW_SWITCH_F_DEREF2 | CUW_SWITCH_F_HAS_FP,
-		.deref2_off = l->sched, .sp_off = l->sp, .ip_off = l->pc, .fp_off = l->bp,
+	struct cuw_interp_desc d = {
+		.ip_start = l->start, .ip_end = l->end,
+		.flags = CUW_INTERP_F_SWITCH, .nr_insns = 7,
+		.insns = {
+			{ CUW_BC_LOAD_U64, 5, 3, 0, -8 },
+			{ CUW_BC_LOAD_U64, 5, 5, 0, l->m },
+			{ CUW_BC_LOAD_U64, 5, 5, 0, l->curg },
+			{ CUW_BC_LOAD_U64, 0, 5, 0, l->sched + l->pc },
+			{ CUW_BC_LOAD_U64, 1, 5, 0, l->sched + l->sp },
+			{ CUW_BC_LOAD_U64, 2, 5, 0, l->sched + l->bp },
+			{ CUW_BC_SWITCH, 0, 1, 2, 0 },
+		},
 	};
 
 	if (rc)
@@ -36,12 +41,9 @@ static int go_capture(struct layout *l, struct cuw_unwind_self_req *q)
 	sched = curg + l->sched;
 	sp = *(uintptr_t *)(sched + l->sp);
 
-	// The UAPI has two loads, but FS -> g0 -> m -> curg needs three.
-	// Fold the stable g0->m link into a displacement on this locked M.
-	delta = (intptr_t)(m + l->curg) - (intptr_t)g0;
-	if (delta < INT_MIN || delta > INT_MAX || curg == g0 ||
+	if (curg == g0 ||
 	    *(uintptr_t *)m != g0 || *(uintptr_t *)(curg + l->m) != m) {
-		fprintf(stderr, "invalid g0/m/curg relationship or displacement\n");
+		fprintf(stderr, "invalid g0/m/curg relationship\n");
 		return 1;
 	}
 	// In Go 1.22 g starts with stack{lo,hi}. Check both live stacks.
@@ -50,16 +52,15 @@ static int go_capture(struct layout *l, struct cuw_unwind_self_req *q)
 		fprintf(stderr, "unexpected g0 or goroutine stack bounds\n");
 		return 1;
 	}
-	d.deref1_off = delta;
 	fd = open(CUW_DEVICE_PATH, O_RDWR | O_CLOEXEC);
-	if (fd < 0 || ioctl(fd, CUW_IOC_REG_SWITCH, &d) < 0) {
-		perror("CUW_SWITCH_GO_STACK");
+	if (fd < 0 || ioctl(fd, CUW_IOC_REG_INTERP, &d) < 0) {
+		perror("CUW_IOC_REG_INTERP");
 		return 1;
 	}
 	q->max_entries = CUW_MAX_TRACE_ENTRIES;
 	rc = cuw_capture(q);
 	struct cuw_unreg_req u = { .id = d.id };
-	if (ioctl(fd, CUW_IOC_UNREG_SWITCH, &u) < 0)
+	if (ioctl(fd, CUW_IOC_UNREG_INTERP, &u) < 0)
 		rc = 1;
 	close(fd);
 	if (rc)

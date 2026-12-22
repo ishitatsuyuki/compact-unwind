@@ -7,13 +7,11 @@ of Linux's deferred user-space unwinding infrastructure (`CONFIG_UNWIND_USER=y`)
 
 - **Compact Unwind Format (`CUW1`)**: Two-level deduplicated CFI-chunk format
   inspired by `compact-frame`, with user/file-backed zero-copy tables cached by
-  ELF GNU Build-ID (and PE timestamp/size) using atomic renames.
+  converter revision and ELF GNU Build-ID or file content hash using atomic renames.
 - **DWARF & PE Conversion**: Pure-C ELF64 `.eh_frame` and PE64 `.pdata`/`.xdata`
   converters with prologue/body/epilogue chunking and CDE deduplication.
-- **Unified Stack-Switch Descriptors**: Bounded, data-driven descriptors for
-  `sigaltstack` (`__restore_rt`) and Wine 9.0 PE↔Unix stack switching
-  (`__wine_syscall_dispatcher` / `__wine_unix_call_dispatcher`), with reserved
-  kinds for Go goroutine stacks and ARM64 DBT trampolines.
+- **Stack switches** use bounded interpreter bytecode for `sigaltstack`
+  (`__restore_rt`), Wine PE↔Unix dispatchers, Go goroutines and fibers.
 - **Non-Binary-Search JIT Unwinding (`CUW_JIT_NIBBLEMAP`)**: Lock-free,
   GC-load-barrier-free NibbleMap + direct-indexed metadata table with
   per-JIT-region user-space generation counters, demonstrated on OpenJDK 21
@@ -31,7 +29,7 @@ of Linux's deferred user-space unwinding infrastructure (`CONFIG_UNWIND_USER=y`)
   (`user/cuw_agent.so`, zero undefined symbols / zero `DT_NEEDED`), injected via
   reentrancy-safe raw-syscall `ptrace` (`user/cuw_inject`), with event-driven
   trace-pipe hooks on `_dl_debug_state` and Wine `NtMapViewOfSection*` plus
-  `inotify` on JIT perf-map/jitdump files.
+  `inotify` on JIT perf-map/jitdump files and periodic reconciliation.
 
 ## Building
 

@@ -1,0 +1,236 @@
+// SPDX-License-Identifier: GPL-2.0-only
+#define _GNU_SOURCE
+#include <errno.h>
+#include <fcntl.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/ioctl.h>
+#include <sys/mman.h>
+#include <unistd.h>
+#include "test_common.h"
+#include "cuw_agent_syscall.h"
+
+#define CHECK(x) do { if (!(x)) { fprintf(stderr, "failed line %d: %s\n", __LINE__, #x); return 1; } } while (0)
+
+static struct cuw_unwind_self_req q = { .max_entries = CUW_MAX_TRACE_ENTRIES, .flags = 1 };
+static uintptr_t stack[64];
+static struct { uintptr_t pc, sp; } saved = { .sp = (uintptr_t)stack };
+static int fd;
+
+__attribute__((noinline, aligned(256))) static int trigger(void)
+{
+	int rc = cuw_capture(&q);
+
+	__asm__ volatile("" ::: "memory");
+	return rc;
+}
+
+static int install(int exact)
+{
+	static struct cuw_unreg_req old;
+	struct cuw_interp_desc d = {
+		.ip_start = (uintptr_t)trigger, .ip_end = (uintptr_t)trigger + 64,
+		.root_addr = (uintptr_t)&saved, .flags = CUW_INTERP_F_SWITCH,
+		.nr_insns = 3, .insns = {
+			{ CUW_BC_LOAD_U64, 0, 5, 0, 0 },
+			{ CUW_BC_LOAD_U64, 1, 5, 0, sizeof(uintptr_t) },
+			{ CUW_BC_SWITCH, 0, 1, 7, exact },
+		},
+	};
+
+	if (old.id)
+		CHECK(!ioctl(fd, CUW_IOC_UNREG_INTERP, &old));
+	CHECK(!ioctl(fd, CUW_IOC_REG_INTERP, &d));
+	old.id = d.id;
+	return 0;
+}
+
+/* No fixture bytes are executed. Different CFA rules pick different markers. */
+static int expect(uintptr_t pc, uintptr_t caller, unsigned int mask)
+{
+	saved.pc = pc;
+	for (int round = 0; round < 2; round++) {
+		CHECK(!trigger());
+		CHECK((q.status & (mask | CUW_USED_STACK_SWITCH)) == (mask | CUW_USED_STACK_SWITCH));
+		CHECK(!(q.status & CUW_USED_INTERP));
+		CHECK(q.nr_entries >= 2);
+		CHECK(q.entries[q.nr_entries - 1] == (caller ? caller : pc));
+	}
+	return 0;
+}
+
+static int boundaries(void)
+{
+	enum { BASE = 0x10000000, IP = BASE + 16 * 4096 };
+	struct cuw_region regions[17], *r = &regions[16];
+	struct cuw_row row = { .cfa = 16, .ra = -8 };
+	struct {
+		struct cuw_table_hdr h;
+		struct cuw_addr_chunk chunks[3];
+		struct cuw_cde cdes[2];
+		uint8_t data[6];
+	} table = {
+		.h = { .magic = CUW_TABLE_MAGIC, .version = CUW_TABLE_VERSION,
+		       .arch = CUW_ARCH_X86_64, .total_size = sizeof(table),
+		       .nr_addr_chunks = 3, .addr_chunks_off = 48, .nr_cdes = 2,
+		       .cdes_off = 72, .fre_data_size = 6, .fre_data_off = 88 },
+		.chunks = { { 0, 0, 0 }, { 16, 1, 0 }, { 128, CUW_CDE_NONE, 0 } },
+		.cdes = { { 0, 1, 0, CUW_CDE_F_SIGNAL_FRAME }, { 3, 1, 0, 0 } },
+		.data = { 0, 0, 1, 0, 0, 4 },
+	};
+	struct cuw_reg_table_req t = {
+		.code_base = IP - 32, .code_size = 128,
+		.table_addr = (uintptr_t)&table, .table_size = sizeof(table),
+	};
+	struct cuw_interp_desc bad = {
+		.flags = CUW_INTERP_F_RUN_AT_ENTRY, .nr_insns = 1,
+		.insns = { { CUW_BC_SWITCH, 0, 1, 2, 0 } },
+	};
+
+	CHECK(ioctl(fd, CUW_IOC_REG_INTERP, &bad) < 0 && errno == EINVAL);
+	bad.insns[0].op = CUW_BC_STOP;
+	CHECK(!ioctl(fd, CUW_IOC_REG_INTERP, &bad));
+	CHECK(!ioctl(fd, CUW_IOC_REG_TABLE, &t));
+	CHECK(!install(CUW_BC_SWITCH_EXACT_IP));
+	stack[0] = 0x1111;
+	stack[1] = 0x2222;
+	stack[2] = 0x3333;
+	stack[3] = 0x4444;
+	CHECK(!expect(IP + 31, stack[3], CUW_USED_TABLE));
+	for (int i = 0; i < 17; i++)
+		CHECK(!cuw_region_init(regions + i, fd, BASE + 4096 * i, i == 16 ? 4096 : 32));
+	CHECK(!cuw_publish(r, IP, 32, &row, 1));
+	CHECK(!cuw_publish(r, IP + 36, 32, &row, 1));
+	CHECK(!expect(IP + 31, stack[1], CUW_USED_JIT_NIBBLEMAP));
+	CHECK(!expect(IP + 32, 0, 0));
+	CHECK(!expect(IP + 35, 0, 0));
+	CHECK(!expect(IP + 36, stack[1], CUW_USED_JIT_NIBBLEMAP));
+	row.cfa = 24;
+	CHECK(!cuw_publish(r, IP, 32, &row, 1));
+	CHECK(!expect(IP + 31, stack[2], CUW_USED_JIT_NIBBLEMAP));
+	CHECK(!install(0));
+	CHECK(!expect(IP + 32, stack[2], CUW_USED_JIT_NIBBLEMAP));
+	CHECK(!install(CUW_BC_SWITCH_EXACT_IP));
+	/* A cached table overlaps the JIT. The signal row supplies an exact PC. */
+	stack[0] = IP;
+	CHECK(!expect(IP - 32, stack[3], CUW_USED_TABLE | CUW_USED_JIT_NIBBLEMAP));
+	CHECK(!expect(IP, stack[2], CUW_USED_JIT_NIBBLEMAP));
+	CHECK(!cuw_forget(r, IP));
+	CHECK(!expect(IP, 0, 0));
+	for (int i = 0; i < 17; i++)
+		CHECK(!cuw_region_close(regions + i));
+	CHECK(!ioctl(fd, CUW_IOC_UNREG_TABLE, &(struct cuw_unreg_req){ .id = t.id }));
+	return 0;
+}
+
+static int runtime(void)
+{
+	char path[64];
+	uint8_t *code = mmap(NULL, 4096, PROT_READ | PROT_WRITE | PROT_EXEC,
+			     MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+	uintptr_t ip = (uintptr_t)code;
+	FILE *map;
+
+	CHECK(code != MAP_FAILED);
+	snprintf(path, sizeof(path), "/tmp/perf-%d.map", getpid());
+	map = fopen(path, "wx");
+	CHECK(map);
+	memcpy(code, "\x48\x83\xec\x10", 4);
+	memcpy(code + 64, "\x48\x83\xec\x08", 4);
+	fprintf(map, "%lx 20 first\n%lx 20 second\n", ip, ip + 64);
+	CHECK(!fflush(map) && cuw_refresh() > 0);
+	CHECK(!expect(ip + 4, stack[2], CUW_USED_JIT_NIBBLEMAP));
+	CHECK(!expect(ip + 68, stack[1], CUW_USED_JIT_NIBBLEMAP));
+	code[3] = 24;
+	CHECK(!ftruncate(fileno(map), 0));
+	rewind(map);
+	fprintf(map, "%lx 20 replaced\n", ip);
+	CHECK(!fflush(map) && cuw_refresh() > 0);
+	CHECK(!expect(ip + 4, stack[3], CUW_USED_JIT_NIBBLEMAP));
+	CHECK(!expect(ip + 68, 0, 0));
+	/* A LuaJIT spill moves the first representable byte from +28 to +32. */
+	const uint8_t lua[] = { 0x41, 0xc7, 0x86, 0x38, 0xf1, 0xff, 0xff, 1, 0, 0, 0 };
+	memcpy(code + 28, lua, sizeof(lua));
+	stack[11] = 0x5555;
+	stack[13] = 0x6666;
+	CHECK(!ftruncate(fileno(map), 0));
+	rewind(map);
+	fprintf(map, "%lx 40 trace\n", ip + 28);
+	CHECK(!fflush(map) && cuw_refresh() > 0);
+	CHECK(!expect(ip + 28, stack[11], CUW_USED_JIT_NIBBLEMAP));
+	memcpy(code + 28, "\x48\x83\xc4\xf0", 4);
+	memcpy(code + 32, lua, sizeof(lua));
+	CHECK(cuw_refresh() > 0);
+	CHECK(!expect(ip + 28, 0, 0));
+	CHECK(!expect(ip + 32, stack[13], CUW_USED_JIT_NIBBLEMAP));
+	/* Two distinct starts in one bucket cannot both be published. */
+	memcpy(code + 48, "\x48\x83\xec\x10", 4);
+	fprintf(map, "%lx 10 conflict\n", ip + 48);
+	CHECK(!fflush(map) && cuw_refresh() == -EEXIST);
+	CHECK(!fclose(map) && !unlink(path));
+	CHECK(cuw_refresh() > 0);
+	CHECK(!expect(ip + 32, 0, 0));
+	CHECK(!munmap(code, 4096));
+	return 0;
+}
+
+/* Replace the same mapped address with another PE of identical size and
+ * timestamp. The first refresh must remove the previous table immediately.
+ */
+static int modules(void)
+{
+	char path[] = "tests/replace-XXXXXX.exe";
+	uint8_t bytes[2048];
+	int src = open("tests/fixture.exe", O_RDONLY), dst = mkstemps(path, 4);
+	void *base;
+	uintptr_t pc;
+	int count;
+	struct arena arena = { .size = 1 << 20 };
+	struct cuw_conversion c = { .alloc = bump, .opaque = &arena };
+	struct cuw_reg_table_req blocker = { .code_size = 16384 };
+
+	CHECK(src >= 0 && dst >= 0 && read(src, bytes, sizeof(bytes)) == sizeof(bytes));
+	base = mmap(NULL, 16384, PROT_READ, MAP_PRIVATE, src, 0);
+	CHECK(base != MAP_FAILED);
+	pc = (uintptr_t)base + 0x1010;
+	stack[4] = 0x7777;
+	stack[8] = 0x8888;
+	/* Hold an overlapping registration for one scan, then release it. */
+	arena.data = pages(arena.size);
+	CHECK(arena.data && !cuw_pe(&c, bytes, sizeof(bytes)));
+	blocker.code_base = (uintptr_t)base;
+	blocker.table_addr = (uintptr_t)c.table;
+	blocker.table_size = c.table->total_size;
+	CHECK(!ioctl(fd, CUW_IOC_REG_TABLE, &blocker));
+	count = cuw_refresh() + 1;
+	CHECK(!ioctl(fd, CUW_IOC_UNREG_TABLE, &(struct cuw_unreg_req){ .id = blocker.id }));
+	release(arena.data, arena.size);
+	CHECK(!expect(pc, 0, 0));
+	CHECK(cuw_refresh() == count);
+	CHECK(count > 0 && !expect(pc, stack[4], CUW_USED_TABLE));
+	bytes[515] = 64;
+	bytes[1541] = 0x72;
+	CHECK(write(dst, bytes, sizeof(bytes)) == sizeof(bytes));
+	CHECK(mmap(base, 16384, PROT_READ, MAP_PRIVATE | MAP_FIXED, dst, 0) == base);
+	CHECK(cuw_refresh() == count && !expect(pc, stack[8], CUW_USED_TABLE));
+	CHECK(!munmap(base, 16384) && !unlink(path));
+	close(src);
+	close(dst);
+	return 0;
+}
+
+int main(void)
+{
+	int rc = prepare();
+
+	if (rc)
+		return rc;
+	fd = open(CUW_DEVICE_PATH, O_RDWR | O_CLOEXEC);
+	CHECK(fd >= 0);
+	CHECK(!boundaries());
+	CHECK(!runtime());
+	CHECK(!modules());
+	close(fd);
+	puts("PASS cold/warm PC boundaries, VM validation, overlapping JIT 17 and JIT/module refresh");
+	return 0;
+}

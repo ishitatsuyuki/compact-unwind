@@ -117,6 +117,35 @@ def main():
         assert r[0x1000][1] == 8 and r[0x1004][1] == 40 and r[0x1044][1] == 72
         assert r[0x1080][1] == 40 and r[0x1081][1:4] == (48, -8, -48)
         assert len({idx for _, idx, _ in chunks if idx != 65535}) == 2
+        exits = pe()
+        exits[512+16:512+21] = bytes.fromhex("48 83 c4 20 c3")
+        exits[512+56:512+64] = bytes.fromhex("48 81 c4 20 00 00 00 c3")
+        # push rbp, push r12, sub rsp,32, lea rbp,[rsp+16]
+        exits[1552:1564] = bytes.fromhex("01 0c 04 15 0c 03 07 32 03 c0 01 50")
+        exits[576:588] = bytes.fromhex("55 41 54 48 83 ec 20 48 8d 6c 24 10")
+        exits[608:616] = bytes.fromhex("48 8d 65 10 41 5c 5d c3")
+        exits[629:640] = bytes.fromhex("48 8d a5 10 00 00 00 41 5c 5d c3")
+        chunks, r = convert(exits)
+
+        def rule(pc):
+            return r[max(a for a in r if a <= pc)][:4]
+
+        for ret in (0x1014, 0x103f):
+            assert rule(ret - 1) == (0, 40, -8, None)
+            assert rule(ret) == (0, 8, -8, None)
+        assert rule(0x1015) == (0, 40, -8, None)
+        for pop in (0x1064, 0x107c):
+            assert rule(pop - 1) == (1, 40, -8, -16)
+            assert rule(pop) == rule(pop + 1) == (0, 24, -8, -16)
+            assert rule(pop + 2) == (0, 16, -8, -16)
+            assert rule(pop + 3) == (0, 8, -8, None)
+        assert rule(0x1068) == (1, 40, -8, -16)
+        exits[512+19] = 8  # inconsistent stack restoration
+        chunks, r = convert(exits)
+        assert (0x1014, 65535, 0) in chunks and r[0x1015][1] == 40
+        exits[528:534] = bytes.fromhex("48 83 c4 20 eb 01")
+        chunks, r = convert(exits)
+        assert (0x1014, 65535, 0) in chunks and r[0x1016][1] == 40
         chunks, r = convert(elf())
         assert r[4096] == (0, 8, -8, None, 1)
         assert r[4097] == (0, 16, -8, -16, 1)

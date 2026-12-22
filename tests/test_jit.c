@@ -45,10 +45,14 @@ int main(void)
 	CHECK(m->code_size == 64 && m->nr_fres == 3 && !m->fre_type);
 	fre = (void *)(m + 1);
 	CHECK(equal(fre, "\0\0\1\1\10\2\xfe\5\10\6\xfe", 11));
-	CHECK(*(uint64_t *)r.desc.meta_arena_addr == 0);
+	CHECK(*(uint64_t *)r.desc.meta_arena_addr == 2);
 	CHECK(!cuw_forget(&r, 0x1000) && map[0] == 0x30 && !index[0]);
-	CHECK(*(uint64_t *)r.desc.meta_arena_addr == 1);
+	CHECK(*(uint64_t *)r.desc.meta_arena_addr == 3);
 	CHECK(cuw_forget(&r, 0x1022) < 0);
+	CHECK(!cuw_ryujit(&r, 0x1024, 64, info, sizeof(info)));
+	CHECK(index[1] == 8 && *(uint64_t *)r.desc.meta_arena_addr == 3);
+	CHECK(!cuw_hotspot(&r, 0x1024, 64, 10, 5));
+	CHECK(index[1] != 8 && *(uint64_t *)r.desc.meta_arena_addr == 4);
 	CHECK(!cuw_prologue(&r, 0x1080, 64, code, sizeof(code), 0));
 	CHECK(equal((void *)(r.desc.meta_arena_addr + index[4] + sizeof(*m)), fre, 11));
 	/* Pushes after mov rbp,rsp must not change CFA = RBP + 16. */

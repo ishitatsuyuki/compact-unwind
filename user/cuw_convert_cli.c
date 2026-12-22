@@ -6,7 +6,7 @@ int main(int argc, char **argv)
 {
 	struct arena a = { .size = 512UL << 20 };
 	struct cuw_conversion c = { .opaque = &a, .alloc = bump };
-	size_t size;
+	size_t size = 0;
 	uint8_t *p;
 	int pe, rc;
 	FILE *out;

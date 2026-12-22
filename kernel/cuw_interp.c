@@ -38,9 +38,13 @@ int cuw_interp_validate(const struct cuw_interp_desc *d)
 		    insn->src >= CUW_INTERP_NR_REGS)
 			return -EINVAL;
 		switch (insn->op) {
+		case CUW_BC_SWITCH:
+			if (!(d->flags & CUW_INTERP_F_SWITCH) ||
+			    (insn->imm & ~CUW_BC_SWITCH_EXACT_IP))
+				return -EINVAL;
+			fallthrough;
 		case CUW_BC_ADD_REG:
 		case CUW_BC_SUB_REG:
-		case CUW_BC_SWITCH:
 			if (insn->aux >= CUW_INTERP_NR_REGS)
 				return -EINVAL;
 			break;
@@ -116,7 +120,7 @@ int cuw_interp_run(const struct cuw_interp_desc *d, u64 ip, u64 sp, u64 fp,
 		case CUW_BC_LOAD_U64:
 			if (!cuw_interp_load(src + (s64)imm, 1U << (insn->op - CUW_BC_LOAD_U8),
 					     dst))
-				return emitted;
+				return -EFAULT;
 			break;
 		case CUW_BC_JZ:
 			if (!src)
@@ -153,17 +157,19 @@ int cuw_interp_run(const struct cuw_interp_desc *d, u64 ip, u64 sp, u64 fp,
 				return emitted;
 			break;
 		case CUW_BC_SWITCH:
-			if (sw_out && *dst && *dst < TASK_SIZE && src && src < TASK_SIZE) {
-				sw_out->ip = *dst;
-				sw_out->sp = src;
-				sw_out->fp = r[aux];
-				sw_out->switched = true;
-			}
+			if (!sw_out || !*dst || *dst >= TASK_SIZE || !src || src >= TASK_SIZE ||
+			    !IS_ALIGNED(src, 8))
+				return -EINVAL;
+			sw_out->ip = *dst;
+			sw_out->sp = src;
+			sw_out->fp = r[aux];
+			sw_out->exact_ip = imm & CUW_BC_SWITCH_EXACT_IP;
+			sw_out->switched = true;
 			return emitted;
 		case CUW_BC_STOP:
 		default:
 			return emitted;
 		}
 	}
-	return emitted;
+	return pc < d->nr_insns ? -ELOOP : (int)emitted;
 }

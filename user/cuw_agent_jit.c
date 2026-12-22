@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: GPL-2.0-only
+#include <errno.h>
 #include "cuw_agent.h"
 #include "cuw_agent_syscall.h"
 
@@ -10,18 +11,17 @@ int cuw_region_init(struct cuw_region *r, int fd, uint64_t base, size_t size)
 	int rc;
 
 	if (!size || size > (512UL << 20) || base + size < base || base % 32)
-		return -1;
+		return -EINVAL;
 	buckets = (size + 31) >> 5;
 	map = ((buckets + 15) / 16) * 8;
-	index = buckets * 4;
+	index = ((buckets + 1) & ~1UL) * 4;
 	pool = 65536 + buckets * 8;
 	p = pages(map + index + pool);
 	if (!p)
-		return -1;
+		return -ENOMEM;
 	*d = (struct cuw_jit_region_desc){
 		.code_base = base, .code_size = size, .bucket_shift = 5,
 		.sub_shift = 1, .max_scan_words = 128,
-		.meta_mode = CUW_JIT_META_SLOT_TABLE,
 		.nibble_map_addr = (uintptr_t)p, .nibble_map_size = map,
 		.meta_index_addr = (uintptr_t)(p + map), .meta_index_size = index,
 		.meta_arena_addr = (uintptr_t)(p + map + index),
@@ -42,8 +42,12 @@ int cuw_region_close(struct cuw_region *r)
 	struct cuw_jit_region_desc *d = &r->desc;
 	struct cuw_unreg_req u = { .id = d->id };
 
-	if (d->code_size && r->fd >= 0 && request(r->fd, CUW_IOC_UNREG_JIT, &u) < 0)
-		return -1;
+	if (d->code_size && r->fd >= 0) {
+		int rc = request(r->fd, CUW_IOC_UNREG_JIT, &u);
+
+		if (rc < 0 && rc != -ENOENT)
+			return rc;
+	}
 	release((void *)d->nibble_map_addr, d->nibble_map_size +
 		d->meta_index_size + d->meta_arena_size);
 	*r = (struct cuw_region){ 0 };
@@ -58,14 +62,64 @@ static int slot(struct cuw_region *r, uint64_t start, uint32_t size, int remove,
 	unsigned int nibble = 1 + ((off & 31) >> 1), old;
 
 	if (!fits(d->code_size, off, size) || off % 2 || nibble > 15)
-		return -1;
+		return -EINVAL;
 	*shift = (bucket & 1) * 4;
 	*byte = (uint8_t *)d->nibble_map_addr + bucket / 2;
 	*index = (uint32_t *)d->meta_index_addr + bucket;
 	old = (__atomic_load_n(*byte, __ATOMIC_RELAXED) >> *shift) & 15;
-	if (remove ? old != nibble : old != 0)
-		return -1;
+	if (old != nibble && (old || remove))
+		return remove ? -ENOENT : -EEXIST;
 	return nibble;
+}
+
+/* Single writer. Readers reject a generation spanning any part of an update. */
+static uint64_t begin_update(struct cuw_region *r)
+{
+	return __atomic_fetch_or((uint64_t *)r->desc.meta_arena_addr,
+				 CUW_JIT_UPDATING, __ATOMIC_ACQ_REL);
+}
+
+static void end_update(struct cuw_region *r, uint64_t gen)
+{
+	__atomic_store_n((uint64_t *)r->desc.meta_arena_addr,
+			 (gen + 1) & ~CUW_JIT_UPDATING, __ATOMIC_RELEASE);
+}
+
+/* Rebuild off-line, then reconcile the complete set of encoded starts.
+ * This also retires methods whose representable body moved to another bucket.
+ * Skip untouched index pages even in very large, sparse code ranges.
+ */
+void cuw_sync_jit(struct cuw_region *live, const struct cuw_region *next)
+{
+	uint8_t *map = (void *)live->desc.nibble_map_addr;
+	const uint8_t *new_map = (void *)next->desc.nibble_map_addr;
+	uint32_t *index = (void *)live->desc.meta_index_addr;
+	const uint32_t *new_index = (void *)next->desc.meta_index_addr;
+	uint8_t *pool = (void *)live->desc.meta_arena_addr;
+	const uint8_t *new_pool = (void *)next->desc.meta_arena_addr;
+	size_t bytes = live->desc.nibble_map_size;
+	uint64_t gen;
+	size_t i;
+
+	if (live->used == next->used && equal(pool + 8, new_pool + 8, next->used - 8)) {
+		for (i = 0; i < bytes; i++)
+			if (map[i] != new_map[i] ||
+			    (map[i] && !equal(index + 2 * i, new_index + 2 * i, 8)))
+				break;
+		if (i == bytes)
+			return;
+	}
+	gen = begin_update(live);
+	copy_bytes(pool + 8, new_pool + 8, next->used - 8);
+	live->used = next->used;
+	for (i = 0; i < bytes; i++) {
+		if (!map[i] && !new_map[i])
+			continue;
+		index[2 * i] = new_index[2 * i];
+		index[2 * i + 1] = new_index[2 * i + 1];
+		map[i] = new_map[i];
+	}
+	end_update(live, gen);
 }
 
 int cuw_forget(struct cuw_region *r, uint64_t start)
@@ -73,12 +127,15 @@ int cuw_forget(struct cuw_region *r, uint64_t start)
 	uint8_t *byte;
 	uint32_t *index;
 	unsigned int shift;
+	uint64_t gen;
+	int rc = slot(r, start, 1, 1, &byte, &index, &shift);
 
-	if (slot(r, start, 1, 1, &byte, &index, &shift) < 0)
-		return -1;
+	if (rc < 0)
+		return rc;
+	gen = begin_update(r);
 	__atomic_fetch_and(byte, ~(15U << shift), __ATOMIC_RELEASE);
 	__atomic_store_n(index, 0, __ATOMIC_RELEASE);
-	__atomic_fetch_add((uint64_t *)(uintptr_t)r->desc.meta_arena_addr, 1, __ATOMIC_RELEASE);
+	end_update(r, gen);
 	return 0;
 }
 
@@ -91,16 +148,17 @@ int cuw_publish(struct cuw_region *r, uint64_t start, uint32_t size,
 	uint8_t *byte;
 	uint32_t value, *index;
 	int nibble;
+	uint64_t gen;
 
 	if (!size || size > 65024 || !count || count > UINT16_MAX || rows->pc)
-		return -1;
+		return -EINVAL;
 	for (i = 0; i < count; i++)
 		if (rows[i].reg > 1 || rows[i].pc >= size ||
 		    (i && rows[i].pc <= rows[i - 1].pc))
-			return -1;
+			return -EINVAL;
 	nibble = slot(r, start, size, 0, &byte, &index, &shift);
 	if (nibble < 0)
-		return -1;
+		return nibble;
 	last = rows + count - 1;
 	/* Inline has no code_size. Use it only for a full bucket so that
 	 * gaps after short methods can be checked with out-of-line metadata.
@@ -117,15 +175,22 @@ int cuw_publish(struct cuw_region *r, uint64_t start, uint32_t size,
 		unsigned int n;
 
 		if (!fits(d->meta_arena_size, r->used, sizeof(*m) + count * 17))
-			return -1;
+			return -ENOSPC;
 		value = r->used;
 		m = (void *)(d->meta_arena_addr + value);
 		*m = (struct cuw_jit_method_meta){ size, count, type, 0 };
 		n = cuw_encode((void *)(m + 1), rows, count, type, 0);
+		if (*index && !(*index & CUW_JIT_META_INLINE_BIT) &&
+		    equal((void *)(d->meta_arena_addr + *index), m, sizeof(*m) + n))
+			return 0;
 		r->used += (sizeof(*m) + n + 3) & ~3U;
 	}
+	if (*index == value)
+		return 0;
+	gen = begin_update(r);
 	__atomic_store_n(index, value, __ATOMIC_RELEASE);
 	__atomic_fetch_or(byte, nibble << shift, __ATOMIC_RELEASE);
+	end_update(r, gen);
 	return 0;
 }
 
@@ -138,7 +203,7 @@ int cuw_hotspot(struct cuw_region *r, uint64_t start, uint32_t size,
 	};
 
 	if (words < 2 || words > INT32_MAX / 8)
-		return -1;
+		return -EINVAL;
 	return cuw_publish(r, start, size, rows + !complete, complete ? 2 : 1);
 }
 
@@ -161,7 +226,7 @@ static int publish_body(struct cuw_region *r, uint64_t start, uint32_t size,
 	while (((start + off) & 1) || ((start + off) & 31) == 30)
 		off++;
 	if (off >= size)
-		return -1;
+		return -EOPNOTSUPP;
 	row.pc = 0;
 	return cuw_publish(r, start + off, size - off, &row, 1);
 }
@@ -294,7 +359,7 @@ int cuw_prologue(struct cuw_region *r, uint64_t start, uint32_t size,
 			/* TurboFan and standard native frames can adjust RSP
 			 * dynamically after establishing the frame pointer. */
 			if (!row.has_fp)
-				return -1;
+				return -EOPNOTSUPP;
 			row.reg = CUW_CFA_REG_FP;
 			row.pc = i + 3;
 			if ((start & 1) || (start & 31) == 30)
@@ -305,10 +370,14 @@ int cuw_prologue(struct cuw_region *r, uint64_t start, uint32_t size,
 			break;
 		}
 		if (!add || add > (1U << 20))
-			return -1;
+			return -EOPNOTSUPP;
 		row.cfa += add;
 		row.pc = i;
 		rows[count++] = row;
 	}
-	return count > 1 ? cuw_publish(r, start, size, rows, count) : -1;
+	if (count == 1)
+		return -EOPNOTSUPP; /* No recognized frame. */
+	if ((start & 1) || (start & 31) == 30)
+		return publish_body(r, start, size, rows[count - 1]);
+	return cuw_publish(r, start, size, rows, count);
 }

@@ -1,5 +1,6 @@
 /cuw_napi.node
 /libcuwpy.so
+/test_boundaries
 /test_coroutine_switch
 /test_fcontext_switch
 /test_interp_array

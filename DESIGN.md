@@ -13,10 +13,8 @@ It demonstrates:
 2. **DWARF (`.eh_frame`) and PE (`.pdata`/`.xdata`) Conversion**: Userland conversion
    of unmodified ELF binaries and Wine PE modules into `CUW1` tables with prologue/body/epilogue
    chunking and CDE deduplication.
-3. **Unified Stack-Switch Descriptors**: Safe, bounded, data-driven stack-switch rules
-   supporting `sigaltstack` (`__restore_rt` / `rt_sigframe`) and Wine PE<->Unix stack
-   transitions (`__wine_syscall_dispatcher` / `wine_unix_call`), with forward-compatible
-   descriptor kinds for Go goroutine stacks (`g0`/`gobuf`) and ARM64 DBT trampolines.
+3. **Stack switches** use bounded interpreter bytecode for signal restorers,
+   Wine dispatchers, Go goroutines and fibers.
 4. **Non-Binary-Search JIT Unwinding (NibbleMap)**: A standardized, GC-load-barrier-free
    NibbleMap + direct-indexed metadata slot table (`CUW_JIT_NIBBLEMAP`) allowing O(1)
    code-address-to-unwind-info resolution from native memory with lock-free updates.
@@ -39,7 +37,7 @@ It demonstrates:
 | Unmodified Target Process (C/C++, HotSpot JVM, .NET RyuJIT, Wine) |
 |  [Reentrancy-safe ptrace-injected -nostdlib agent thread]         |
 |   - Scans /proc/self/maps -> converts .eh_frame/.pdata -> CUW1    |
-|   - Registers sigaltstack & Wine PE/Unix stack-switch descriptors |
+|   - Registers sigaltstack & Wine PE/Unix stack-switch programs    |
 |   - Maintains native NibbleMap + meta_index for HotSpot & RyuJIT  |
 |   - Hooks _dl_debug_state / HotSpot CodeCache / CoreCLR JIT       |
 +-------------------------------+-----------------------------------+
@@ -49,10 +47,10 @@ It demonstrates:
 | Out-of-Tree DKMS Kernel Module: compact_unwind.ko                 |
 |  - Per-mm unwind registry (rhashtable/xarray + mmu_notifier)      |
 |    * CUW1 module tables (pinned/copied or user-mapped)            |
-|    * Stack-switch descriptors (sigaltstack, Wine, Go, ARM64 DBT)  |
+|    * Stack-switch programs (sigaltstack, Wine, Go, fibers)       |
 |    * JIT NibbleMap regions (user-space native mmap, zero GC)      |
 |  - Core unwinder engine: cuw_unwind_current(entries, max_entries) |
-|    1. Check stack-switch descriptors for ip in [ip_start, ip_end) |
+|    1. Check stack-switch programs for ip in [ip_start, ip_end)    |
 |    2. Check JIT NibbleMap regions (O(1) backward nibble scan)     |
 |    3. Check CUW1 binary tables (binary search addr_chunks -> CDE) |
 |    4. Fallback to frame-pointer unwinding if enabled              |
@@ -77,11 +75,11 @@ It demonstrates:
   the end of the covered code range.
 - **Level 2 (`struct cuw_cde`, 8 bytes)**:
   `fre_off` (`u32`), `nr_fres` (`u16`), `fre_type` (`u8`: addr offset width 1/2/4 bytes),
-  `flags` (`u8`: signal frame, stack switch, etc.).
+  `flags` (`u8`: signal frame or leaf return address in a register).
 - **Level 3 (FRE stream)**:
   Variable-length records relative to `chunk.start_off`:
   - `addr_off` (1/2/4 bytes per `cde.fre_type`)
-  - `rule` (`u8` bitfield): `cfa_reg` (SP/FP/SPECIAL/SWITCH), `has_ra_off`, `has_fp_off`,
+  - `rule` (`u8` bitfield): `cfa_reg` (SP/FP), `has_ra_off`, `has_fp_off`,
     `ra_in_reg`, `off_size` (1B*8, 2B*8, 4B raw)
   - `cfa_off` (1/2/4B), optional `ra_off`, optional `fp_off`
 
@@ -96,23 +94,28 @@ It demonstrates:
 - `meta_index[start_bucket]` (`u32` array in native `mmap` memory, indexed directly by `start_bucket`):
   - If bit 31 (`CUW_JIT_META_INLINE_BIT`) is set: inline 31-bit packed frame rule
     (encodes `use_fp`, `has_fp`, `cfa_off_words`, `fp_off_words`, `prolog_len`).
-    Zero additional memory reads!
+    The rule covers only its own bucket.
   - If bit 31 is 0: byte offset into `meta_arena` containing `struct cuw_jit_method_meta`
     followed by compact FREs relative to `method_start_pc`.
-- Concurrency: Lock-free publish protocol:
-  1. Write FREs into `meta_arena` (if non-inline).
-  2. Write `meta_index[start_bucket]` with release barrier (`__atomic_store_n(..., __ATOMIC_RELEASE)`).
-  3. Set nibble in `nibble_map` with release barrier.
-  Unloading clears the nibble to `0` first.
+- The first eight bytes of `meta_arena` hold the region generation. A writer
+  sets `CUW_JIT_UPDATING` during replacement and releases the next generation
+  after updating the arena, index and nibbles. Each lookup checks the owning
+  region ID and generation. Unreadable counters disable caching.
+- Refresh builds a new map from the latest record for each method address.
+  It compares the resulting metadata and publishes changed regions, including
+  removals and changes to the first representable instruction.
 
-### 3.3 Stack-Switch Descriptors (`struct cuw_stack_switch_desc`)
-- Matches `ip in [ip_start, ip_end)`.
-- Computes `base` from `SP`, `FP`, `TLS_FS` (`current->thread.fsbase`), `TLS_GS`
-  (`current->thread.gsbase`), or absolute address + `base_off`.
-- Performs 0, 1, or 2 bounded `copy_from_user` pointer dereferences (`DEREF1`, `DEREF2`).
-- Reads `next_ip`, `next_sp`, and optional `next_fp` at fixed offsets.
-- Bypasses the monotonic `next_sp > cur_sp` check while enforcing a bounded max switch count
-  (`CUW_MAX_STACK_SWITCHES = 16`) to prevent cycles.
+### 3.3 Stack-switch bytecode
+
+Register `struct cuw_interp_desc` via `CUW_IOC_REG_INTERP` with
+`CUW_INTERP_F_SWITCH`. The trigger matches the exact frame IP and may repeat
+up to `CUW_MAX_STACK_SWITCHES` times per walk. The program can load saved
+registers from the stack, TLS or a runtime root and optionally emit frames
+before `CUW_BC_SWITCH`. Its immediate selects the next native lookup PC.
+
+- `CUW_BC_SWITCH_EXACT_IP` uses the saved PC for signals and Wine.
+- Zero uses the saved return address minus one for fibers and Go.
+- For native rules, `CUW_CDE_F_SIGNAL_FRAME` selects an exact PC.
 
 ## 4. Directory Layout
 

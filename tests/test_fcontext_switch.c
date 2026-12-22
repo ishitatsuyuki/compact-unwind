@@ -122,7 +122,7 @@ int main(void)
 			{ CUW_BC_LOAD_U64, 5, 6, 0, offsetof(struct saved_frame, rip) },
 			{ CUW_BC_ADD_IMM, 6, 6, 0, sizeof(struct saved_frame) },
 			{ CUW_BC_EMIT, 0, 2, CUW_FRAME_TAG_CUSTOM, 0 },
-			{ CUW_BC_SWITCH, 5, 6, 7, 0 },
+			{ CUW_BC_SWITCH, 5, 6, 7, 0 }, /* saved call return PC */
 		},
 	};
 	struct cuw_unreg_req u = {};

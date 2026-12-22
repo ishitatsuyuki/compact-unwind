@@ -47,42 +47,6 @@ u64 cuw_mm_gen(struct cuw_mm *state)
 	return READ_ONCE(state->gen);
 }
 
-/*
- * Fold per-JIT-region user-space generation counters (at meta_arena_addr + 0)
- * with state->gen once per unwind so JIT method unloads/recompilations
- * invalidate cached JIT rules immediately with zero ioctls.
- */
-u64 cuw_mm_jit_gen(struct cuw_mm *state)
-{
-	u64 base = READ_ONCE(state->gen);
-	u64 acc = 0;
-	u64 addrs[16];
-	unsigned int n = 0, i;
-	struct rb_node *node;
-
-	if (!READ_ONCE(state->kind_count[CUW_JIT]))
-		return base;
-
-	down_read(&state->lock);
-	for (node = rb_first(&state->ranges[CUW_JIT]); node && n < ARRAY_SIZE(addrs);
-	     node = rb_next(node)) {
-		struct cuw_region *r = rb_entry(node, struct cuw_region, node);
-
-		if (r->jit.meta_mode == CUW_JIT_META_SLOT_TABLE &&
-		    r->jit.meta_arena_size >= sizeof(u64))
-			addrs[n++] = r->jit.meta_arena_addr;
-	}
-	up_read(&state->lock);
-
-	for (i = 0; i < n; i++) {
-		u64 g = 0;
-
-		if (!get_user(g, (u64 __user *)(unsigned long)addrs[i]))
-			acc += g * 0x9e3779b97f4a7c15ULL + (i + 1);
-	}
-	return (base << 32) ^ acc;
-}
-
 struct cuw_rule_cache_entry *cuw_mm_cache(struct cuw_mm *state)
 {
 	return state->cache;
@@ -127,6 +91,8 @@ struct cuw_region *cuw_lookup(struct cuw_mm *state, enum cuw_kind kind, u64 ip)
 {
 	struct cuw_region *region;
 
+	if (!READ_ONCE(state->kind_count[kind]))
+		return NULL;
 	down_read(&state->lock);
 	region = cuw_find_locked(state, kind, ip);
 	if (region)
@@ -135,68 +101,30 @@ struct cuw_region *cuw_lookup(struct cuw_mm *state, enum cuw_kind kind, u64 ip)
 	return region;
 }
 
-/*
- * Fast-path frame lookup: reuses cached JIT/table regions without taking
- * state->lock when no stack-switch descriptors exist, and falls back to a
- * single down_read() covering all three region kinds.
- */
-struct cuw_region *cuw_lookup_frame(struct cuw_mm *state, u64 ip, bool allow_switch,
-				    struct cuw_region **cached_jit,
-				    struct cuw_region **cached_tbl,
-				    bool *need_put)
+/* Each cache slot owns one reference until replacement or the end of the walk. */
+static struct cuw_region *cuw_lookup_cached(struct cuw_mm *state, enum cuw_kind kind,
+					    u64 ip, struct cuw_region **cached)
 {
-	struct cuw_region *r;
+	struct cuw_region *r = *cached;
 
-	*need_put = false;
-	if (!allow_switch || !READ_ONCE(state->kind_count[CUW_SWITCH])) {
-		if (*cached_jit && ip >= (*cached_jit)->start && ip < (*cached_jit)->end)
-			return *cached_jit;
-		if (*cached_tbl && ip >= (*cached_tbl)->start && ip < (*cached_tbl)->end)
-			return *cached_tbl;
+	if (r && ip >= r->start && ip < r->end)
+		return r;
+	r = cuw_lookup(state, kind, ip);
+	if (r) {
+		if (*cached)
+			cuw_region_put(*cached);
+		*cached = r;
 	}
+	return r;
+}
 
-	down_read(&state->lock);
-	if (allow_switch && state->kind_count[CUW_SWITCH]) {
-		r = cuw_find_locked(state, CUW_SWITCH, ip);
-		if (r) {
-			refcount_inc(&r->refs);
-			up_read(&state->lock);
-			*need_put = true;
-			return r;
-		}
-	}
-	if (state->kind_count[CUW_JIT]) {
-		if (*cached_jit && ip >= (*cached_jit)->start && ip < (*cached_jit)->end) {
-			up_read(&state->lock);
-			return *cached_jit;
-		}
-		r = cuw_find_locked(state, CUW_JIT, ip);
-		if (r) {
-			refcount_inc(&r->refs);
-			up_read(&state->lock);
-			if (*cached_jit)
-				cuw_region_put(*cached_jit);
-			*cached_jit = r;
-			return r;
-		}
-	}
-	if (state->kind_count[CUW_TABLE]) {
-		if (*cached_tbl && ip >= (*cached_tbl)->start && ip < (*cached_tbl)->end) {
-			up_read(&state->lock);
-			return *cached_tbl;
-		}
-		r = cuw_find_locked(state, CUW_TABLE, ip);
-		if (r) {
-			refcount_inc(&r->refs);
-			up_read(&state->lock);
-			if (*cached_tbl)
-				cuw_region_put(*cached_tbl);
-			*cached_tbl = r;
-			return r;
-		}
-	}
-	up_read(&state->lock);
-	return NULL;
+struct cuw_region *cuw_lookup_native(struct cuw_mm *state, u64 ip,
+				     struct cuw_region **cached_jit,
+				     struct cuw_region **cached_tbl)
+{
+	struct cuw_region *jit = cuw_lookup_cached(state, CUW_JIT, ip, cached_jit);
+
+	return jit ?: cuw_lookup_cached(state, CUW_TABLE, ip, cached_tbl);
 }
 
 void cuw_region_put(struct cuw_region *r)
@@ -238,8 +166,6 @@ static int cuw_insert(struct cuw_mm *state, struct cuw_region *r)
 	if (ret)
 		return ret;
 	refcount_inc(&r->refs);
-	if (r->kind == CUW_INTERP || r->kind == CUW_SWITCH)
-		r->interp->id = r->id;
 	if (entry) {
 		xa_set_mark(&state->ids, r->id, CUW_ENTRY_MARK);
 	} else {
@@ -270,9 +196,7 @@ static int cuw_remove(struct cuw_mm *state, enum cuw_kind kind, u32 id,
 
 	guard(rwsem_write)(&state->lock);
 	r = xa_load(&state->ids, id);
-	/* Only userspace bytecode carries CUW_INTERP_F_SWITCH. */
-	if (r && kind == CUW_INTERP && r->kind == CUW_SWITCH &&
-	    (r->interp->flags & CUW_INTERP_F_SWITCH))
+	if (r && kind == CUW_INTERP && r->kind == CUW_SWITCH)
 		kind = CUW_SWITCH;
 	if (!r || r->kind != kind || (expected && r != expected))
 		return -ENOENT;
@@ -427,61 +351,6 @@ static int cuw_prepare_table(struct cuw_region *r, const struct cuw_reg_table_re
 	return 0;
 }
 
-static void cuw_emit(struct cuw_interp_desc *prog, u8 op, u8 dst, u8 src, u8 aux, s32 imm)
-{
-	prog->insns[prog->nr_insns++] = (struct cuw_bc_insn) {
-		.op = op, .dst = dst, .src = src, .aux = aux, .imm = imm,
-	};
-}
-
-static int cuw_prepare_switch(struct cuw_region *r, const struct cuw_stack_switch_desc *d)
-{
-	struct cuw_interp_desc *prog;
-	bool has_fp = d->flags & CUW_SWITCH_F_HAS_FP;
-	u8 base = 1 + d->base_src;
-	s32 off = d->base_off;
-
-	if (d->ip_start >= d->ip_end || d->ip_end > TASK_SIZE ||
-	    d->base_src > CUW_BASE_ABS_ADDR ||
-	    d->kind < CUW_SWITCH_SIGALTSTACK || d->kind > CUW_SWITCH_COROUTINE ||
-	    d->flags & ~(CUW_SWITCH_F_DEREF1 | CUW_SWITCH_F_DEREF2 |
-			 CUW_SWITCH_F_HAS_FP | CUW_SWITCH_F_SIGNAL))
-		return -EINVAL;
-	if (!IS_ENABLED(CONFIG_X86_64) &&
-	    (d->base_src == CUW_BASE_TLS_FS || d->base_src == CUW_BASE_TLS_GS))
-		return -EOPNOTSUPP;
-
-	prog = kzalloc_obj(*prog, GFP_KERNEL_ACCOUNT);
-	if (!prog)
-		return -ENOMEM;
-	r->interp = prog;
-	r->start = d->ip_start;
-	r->end = d->ip_end;
-	prog->root_addr = d->abs_addr;
-
-	/*
-	 * CUW_BASE_SP through CUW_BASE_ABS_ADDR map to r1 through r5.
-	 * Fold each offset into the next load, leaving the final base in r0.
-	 */
-	if (d->flags & CUW_SWITCH_F_DEREF1) {
-		cuw_emit(prog, CUW_BC_LOAD_U64, 0, base, 0, off);
-		base = 0;
-		off = d->deref1_off;
-	}
-	if (d->flags & CUW_SWITCH_F_DEREF2) {
-		cuw_emit(prog, CUW_BC_LOAD_U64, 0, base, 0, off);
-		base = 0;
-		off = d->deref2_off;
-	}
-	cuw_emit(prog, CUW_BC_ADD_IMM, 0, base, 0, off);
-	cuw_emit(prog, CUW_BC_LOAD_U64, 5, 0, 0, d->ip_off);
-	cuw_emit(prog, CUW_BC_LOAD_U64, 6, 0, 0, d->sp_off);
-	if (has_fp)
-		cuw_emit(prog, CUW_BC_LOAD_U64, 7, 0, 0, d->fp_off);
-	cuw_emit(prog, CUW_BC_SWITCH, 5, 6, has_fp ? 7 : 2, 0);
-	return 0;
-}
-
 static int cuw_prepare_jit(struct cuw_region *r)
 {
 	struct cuw_jit_region_desc *j = &r->jit;
@@ -496,18 +365,16 @@ static int cuw_prepare_jit(struct cuw_region *r)
 		j->max_scan_words = 128;
 	if (!cuw_user_span(j->code_base, j->code_size) ||
 	    j->bucket_shift > 31 || j->sub_shift >= j->bucket_shift ||
-	    j->max_scan_words > CUW_MAX_SCAN_WORDS ||
-	    j->meta_mode > CUW_JIT_META_INLINE_HDR)
+	    j->max_scan_words > CUW_MAX_SCAN_WORDS)
 		return -EINVAL;
 	buckets = ((j->code_size - 1) >> j->bucket_shift) + 1;
 	if (!cuw_user_span(j->nibble_map_addr, j->nibble_map_size) ||
 	    j->nibble_map_size < DIV_ROUND_UP_ULL(buckets, 2))
 		return -EINVAL;
-	if (j->meta_mode == CUW_JIT_META_SLOT_TABLE &&
-	    (!cuw_user_span(j->meta_index_addr, j->meta_index_size) ||
-	     !IS_ALIGNED(j->meta_index_addr, sizeof(u32)) ||
-	     j->meta_index_size / sizeof(u32) < buckets ||
-	     (j->meta_arena_size && !cuw_user_span(j->meta_arena_addr, j->meta_arena_size))))
+	if (!cuw_user_span(j->meta_index_addr, j->meta_index_size) ||
+	    !IS_ALIGNED(j->meta_index_addr, sizeof(u32)) ||
+	    j->meta_index_size / sizeof(u32) < buckets ||
+	    (j->meta_arena_size && !cuw_user_span(j->meta_arena_addr, j->meta_arena_size)))
 		return -EINVAL;
 	r->start = j->code_base;
 	r->end = r->start + j->code_size;
@@ -539,7 +406,6 @@ static int cuw_prepare_interp(struct cuw_region *r)
 static int cuw_register(unsigned int cmd, void __user *arg)
 {
 	struct cuw_reg_table_req req;
-	struct cuw_stack_switch_desc sw;
 	struct cuw_region *r;
 	struct cuw_mm *state;
 	u32 __user *id;
@@ -556,13 +422,6 @@ static int cuw_register(unsigned int cmd, void __user *arg)
 			goto out;
 		id = &((struct cuw_reg_table_req __user *)arg)->id;
 		ret = cuw_prepare_table(r, &req);
-		break;
-	case CUW_IOC_REG_SWITCH:
-		r->kind = CUW_SWITCH;
-		if (copy_from_user(&sw, arg, sizeof(sw)))
-			goto out;
-		id = &((struct cuw_stack_switch_desc __user *)arg)->id;
-		ret = cuw_prepare_switch(r, &sw);
 		break;
 	case CUW_IOC_REG_INTERP:
 		r->kind = CUW_INTERP;
@@ -629,18 +488,15 @@ long cuw_ioctl(struct file *file, unsigned int cmd, unsigned long arg)
 		return -EINVAL;
 	switch (cmd) {
 	case CUW_IOC_REG_TABLE:
-	case CUW_IOC_REG_SWITCH:
 	case CUW_IOC_REG_JIT:
 	case CUW_IOC_REG_INTERP:
 		return cuw_register(cmd, ptr);
 	case CUW_IOC_UNREG_TABLE:
-	case CUW_IOC_UNREG_SWITCH:
 	case CUW_IOC_UNREG_JIT:
 	case CUW_IOC_UNREG_INTERP:
 		if (copy_from_user(&req, ptr, sizeof(req)))
 			return -EFAULT;
 		kind = cmd == CUW_IOC_UNREG_TABLE ? CUW_TABLE :
-		       cmd == CUW_IOC_UNREG_SWITCH ? CUW_SWITCH :
 		       cmd == CUW_IOC_UNREG_JIT ? CUW_JIT : CUW_INTERP;
 		state = cuw_current_mm();
 		return state ? cuw_remove(state, kind, req.id, NULL) : -ENOENT;

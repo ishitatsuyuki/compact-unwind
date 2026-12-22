@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: GPL-2.0-only
+#include <errno.h>
 #include "cuw_agent.h"
 #include "cuw_agent_syscall.h"
 #include "records.h"
@@ -16,10 +17,10 @@ struct module {
 	uint64_t base, inode, end;
 	uint32_t table_id, switch_ids[MAX_SWITCHES];
 	unsigned int nr_switches;
-	int seen, table;
+	int seen;
 	uint8_t *table_map;
 	size_t table_map_len;
-	struct cuw_region jit;
+	struct cuw_region jit, pending;
 };
 
 static struct module modules[MAX_MODULES];
@@ -229,20 +230,24 @@ static void hook_ld_debug_state(void *arg, const struct symbol *s)
 
 static void transition(struct module *m, uint64_t ip, uint64_t size, int wine)
 {
-	int gs_off = wine ? detect_wine_gs_off(ip, size) : 0;
-	struct cuw_stack_switch_desc d = {
+	struct cuw_interp_desc d = {
 		.ip_start = ip, .ip_end = ip + size,
-		.kind = wine ? CUW_SWITCH_WINE_UNIX : CUW_SWITCH_SIGALTSTACK,
-		.base_src = wine ? CUW_BASE_TLS_GS : CUW_BASE_SP,
-		.base_off = gs_off,
-		.flags = CUW_SWITCH_F_HAS_FP |
-			 (wine ? CUW_SWITCH_F_DEREF1 : CUW_SWITCH_F_SIGNAL),
-		.ip_off = wine ? 0x70 : 0xa8, .sp_off = wine ? 0x88 : 0xa0,
-		.fp_off = wine ? 0x98 : 0x78,
+		.flags = CUW_INTERP_F_SWITCH, .nr_insns = 5,
+		.insns = {
+			{ CUW_BC_MOV, 5, 1, 0, 0 },
+			{ CUW_BC_LOAD_U64, 0, 5, 0, wine ? 0x70 : 0xa8 },
+			{ CUW_BC_LOAD_U64, 1, 5, 0, wine ? 0x88 : 0xa0 },
+			{ CUW_BC_LOAD_U64, 2, 5, 0, wine ? 0x98 : 0x78 },
+			{ CUW_BC_SWITCH, 0, 1, 2, CUW_BC_SWITCH_EXACT_IP },
+		},
 	};
 
+	if (wine)
+		d.insns[0] = (struct cuw_bc_insn){
+			CUW_BC_LOAD_U64, 5, 4, 0, detect_wine_gs_off(ip, size)
+		};
 	if (m->nr_switches < MAX_SWITCHES && size &&
-	    request(device, CUW_IOC_REG_SWITCH, &d) >= 0) {
+	    request(device, CUW_IOC_REG_INTERP, &d) >= 0) {
 		m->switch_ids[m->nr_switches++] = d.id;
 	}
 }
@@ -351,14 +356,15 @@ static int elf_build_id(const struct elf_image *e, uint8_t *out, size_t max_out)
 	return 0;
 }
 
-static int make_cache_path(char *out, size_t cap, int pe, const struct elf_image *elf,
-			   const uint8_t *file, size_t len, uint64_t inode)
+static void make_cache_path(char *out, size_t cap, int pe, const struct elf_image *elf,
+			   const uint8_t *file, size_t len)
 {
 	uint8_t bid[32];
 	size_t pos = 0;
+	uint64_t hash = 14695981039346656037ULL;
 	int bid_len;
 
-	pos = append_str(out, cap, pos, "/tmp/cuw-cache/");
+	pos = append_str(out, cap, pos, "/tmp/cuw-cache/v2-");
 	if (!pe && elf) {
 		bid_len = elf_build_id(elf, bid, sizeof(bid));
 		if (bid_len > 0) {
@@ -370,29 +376,14 @@ static int make_cache_path(char *out, size_t cap, int pe, const struct elf_image
 			}
 			out[pos] = 0;
 			append_str(out, cap, pos, ".cuw1");
-			return 1;
-		}
-	} else if (pe && len >= 0x40) {
-		uint32_t pe_off = (uint32_t)little(file + 0x3c, 4);
-		if (pe_off + 0x58 <= len && equal(file + pe_off, "PE\0\0", 4)) {
-			uint32_t ts = (uint32_t)little(file + pe_off + 8, 4);
-			uint32_t img_sz = (uint32_t)little(file + pe_off + 0x50, 4);
-			pos = append_str(out, cap, pos, "pe-");
-			pos = append_hex_u64(out, cap, pos, ts);
-			pos = append_str(out, cap, pos, "-");
-			pos = append_hex_u64(out, cap, pos, img_sz);
-			append_str(out, cap, pos, ".cuw1");
-			return 1;
+			return;
 		}
 	}
-	if (!inode)
-		return 0;
-	pos = append_str(out, cap, pos, "ino-");
-	pos = append_hex_u64(out, cap, pos, inode);
-	pos = append_str(out, cap, pos, "-");
-	pos = append_hex_u64(out, cap, pos, len);
+	for (size_t i = 0; i < len; i++)
+		hash = (hash ^ file[i]) * 1099511628211ULL;
+	pos = append_str(out, cap, pos, pe ? "pe-" : "file-");
+	pos = append_hex_u64(out, cap, pos, hash);
 	append_str(out, cap, pos, ".cuw1");
-	return 1;
 }
 
 static uint8_t *cache_store_and_map(const char *cache_path, const void *table, size_t size,
@@ -428,19 +419,39 @@ static uint8_t *cache_store_and_map(const char *cache_path, const void *table, s
 	return mmap_file_shared(cache_path, mapped_len);
 }
 
+static int register_table(struct module *m, uint8_t *data, size_t len)
+{
+	const struct cuw_table_hdr *h = (const void *)data;
+	const struct cuw_addr_chunk *a;
+	struct cuw_reg_table_req req = {
+		.code_base = m->base, .table_addr = (uintptr_t)data, .table_size = len
+	};
+
+	if (len < sizeof(*h) || h->magic != CUW_TABLE_MAGIC || h->version != CUW_TABLE_VERSION ||
+	    h->total_size != len || h->nr_addr_chunks < 2 ||
+	    !fits(len, h->addr_chunks_off, (uint64_t)h->nr_addr_chunks * sizeof(*a)))
+		return -1;
+	a = (const void *)(data + h->addr_chunks_off);
+	req.code_size = a[h->nr_addr_chunks - 1].start_off;
+	if (request(device, CUW_IOC_REG_TABLE, &req) < 0)
+		return -1;
+	m->table_id = req.id;
+	m->table_map = data;
+	m->table_map_len = len;
+	return 0;
+}
+
 static void load(const struct mapping *map, struct arena *scratch)
 {
 	struct module *m = lookup(map, 0);
 	struct cuw_conversion c = { .alloc = bump, .opaque = scratch };
-	struct cuw_reg_table_req req = { 0 };
-	struct cuw_addr_chunk *a;
 	struct elf_image elf;
-	int vdso = contains(map->path, "[vdso]"), pe, elf_ok = 0, has_key = 0;
+	int vdso = contains(map->path, "[vdso]"), pe, elf_ok = 0;
 	char cache_path[160];
 	size_t len = map->end - map->start, mapped_len = 0;
 	uint8_t *p, *cached = NULL;
 
-	if (!m || m->base)
+	if (!m || m->table_id)
 		return;
 	if (vdso) {
 		p = pages(len);
@@ -451,43 +462,28 @@ static void load(const struct mapping *map, struct arena *scratch)
 		if (!p)
 			return;
 	}
-	*m = (struct module){
-		.base = map->start, .inode = map->inode, .end = map->end, .seen = 1
-	};
+	if (!m->base)
+		*m = (struct module){
+			.base = map->start, .inode = map->inode, .end = map->end, .seen = 1
+		};
 	pe = len >= 2 && equal(p, "MZ", 2);
 	if (!pe && !elf_open(&elf, p, len)) {
 		elf_ok = 1;
-		if (vdso || contains(map->path, "/libc.so"))
+		if (!m->nr_switches && (vdso || contains(map->path, "/libc.so")))
 			restorer(m, &elf);
-		if (contains(map->path, "ntdll.so"))
+		if (!m->nr_switches && contains(map->path, "ntdll.so"))
 			elf_symbols(&elf, m->base, dispatcher, m);
 		if (contains(map->path, "ld-linux"))
 			elf_symbols(&elf, m->base, hook_ld_debug_state, m);
 	}
 
-	if (!vdso)
-		has_key = make_cache_path(cache_path, sizeof(cache_path), pe,
-					  elf_ok ? &elf : NULL, p, len, map->inode);
-	if (has_key)
+	if (!vdso) {
+		make_cache_path(cache_path, sizeof(cache_path), pe, elf_ok ? &elf : NULL, p, len);
 		cached = mmap_file_shared(cache_path, &mapped_len);
+	}
 	if (cached) {
-		const struct cuw_table_hdr *h = (const void *)cached;
-		if (h->magic == CUW_TABLE_MAGIC && h->version == CUW_TABLE_VERSION &&
-		    h->total_size == mapped_len && h->nr_addr_chunks >= 2 &&
-		    h->addr_chunks_off + (uint64_t)h->nr_addr_chunks * sizeof(*a) <= mapped_len) {
-			a = (void *)(cached + h->addr_chunks_off);
-			req.code_base = m->base;
-			req.code_size = a[h->nr_addr_chunks - 1].start_off;
-			req.table_size = h->total_size;
-			req.table_addr = (uintptr_t)cached;
-			if (request(device, CUW_IOC_REG_TABLE, &req) >= 0) {
-				m->table_id = req.id;
-				m->table = 1;
-				m->table_map = cached;
-				m->table_map_len = mapped_len;
-				goto out;
-			}
-		}
+		if (!register_table(m, cached, mapped_len))
+			goto out;
 		release(cached, mapped_len);
 		cached = NULL;
 	}
@@ -495,11 +491,7 @@ static void load(const struct mapping *map, struct arena *scratch)
 	scratch->used = 0;
 	if (pe ? cuw_pe(&c, p, len) : cuw_dwarf(&c, p, len))
 		goto out;
-	a = (void *)((uint8_t *)c.table + c.table->addr_chunks_off);
-	req.code_base = m->base;
-	req.code_size = a[c.table->nr_addr_chunks - 1].start_off;
-	req.table_size = c.table->total_size;
-	if (has_key)
+	if (!vdso)
 		cached = cache_store_and_map(cache_path, c.table, c.table->total_size, &mapped_len);
 	if (!cached || mapped_len != c.table->total_size) {
 		if (cached)
@@ -510,47 +502,58 @@ static void load(const struct mapping *map, struct arena *scratch)
 			goto out;
 		copy_bytes(cached, c.table, mapped_len);
 	}
-	req.table_addr = (uintptr_t)cached;
-	if (request(device, CUW_IOC_REG_TABLE, &req) >= 0) {
-		m->table_id = req.id;
-		m->table = 1;
-		m->table_map = cached;
-		m->table_map_len = mapped_len;
-	} else {
+	if (register_table(m, cached, mapped_len))
 		release(cached, mapped_len);
-	}
 out:
+	if (!m->table_id && !m->nr_switches)
+		*m = (struct module){ 0 };
 	release(p, len);
 }
 
-static void unload(struct module *m)
+static int unload(struct module *m)
 {
-	struct cuw_unreg_req u;
+	struct cuw_unreg_req u = { 0 };
+	int rc;
 
 	while (m->nr_switches) {
 		u.id = m->switch_ids[m->nr_switches - 1];
-		if (request(device, CUW_IOC_UNREG_SWITCH, &u) < 0)
-			return;
+		rc = request(device, CUW_IOC_UNREG_INTERP, &u);
+		if (rc < 0 && rc != -ENOENT)
+			return rc;
 		m->nr_switches--;
 	}
 	u.id = m->table_id;
-	if (m->table && request(device, CUW_IOC_UNREG_TABLE, &u) < 0)
-		return;
-	m->table = 0;
+	if (m->table_id) {
+		rc = request(device, CUW_IOC_UNREG_TABLE, &u);
+		if (rc < 0 && rc != -ENOENT)
+			return rc;
+	}
+	m->table_id = 0;
 	if (m->table_map) {
 		release(m->table_map, m->table_map_len);
 		m->table_map = NULL;
 		m->table_map_len = 0;
 	}
-	if (cuw_region_close(&m->jit))
-		return;
+	rc = cuw_region_close(&m->jit);
+	if (rc)
+		return rc;
 	*m = (struct module){ 0 };
+	return 0;
 }
+
+#define METHOD_BUCKETS 16384
+
+struct method_record {
+	struct symbol symbol;
+	struct method_record *next;
+};
 
 struct scan {
 	struct mapping *maps;
 	unsigned int n;
-	int hotspot;
+	int hotspot, error;
+	struct arena *scratch;
+	struct method_record **records;
 };
 
 static int v8_trampoline(const struct symbol *s)
@@ -563,11 +566,32 @@ static int v8_trampoline(const struct symbol *s)
 		equal(s->name, ignition, sizeof(ignition) - 1));
 }
 
-static void method(void *arg, const struct symbol *s)
+/* perf maps and jitdumps may contain several versions at one address. */
+static void remember_method(void *arg, const struct symbol *s)
 {
 	struct scan *scan = arg;
+	unsigned int h = (s->addr >> 4) % METHOD_BUCKETS;
+	struct method_record *r;
+
+	for (r = scan->records[h]; r; r = r->next)
+		if (r->symbol.addr == s->addr)
+			break;
+	if (!r) {
+		r = bump(scan->scratch, sizeof(*r));
+		if (!r) {
+			scan->error = -ENOMEM;
+			return;
+		}
+		r->next = scan->records[h];
+		scan->records[h] = r;
+	}
+	r->symbol = *s;
+}
+
+static void method(struct scan *scan, const struct symbol *s)
+{
 	uint8_t code[160];
-	int trampoline = v8_trampoline(s);
+	int rc, trampoline = v8_trampoline(s);
 	size_t off = 0, n = trampoline ? sizeof(code) : 96;
 	unsigned int i;
 
@@ -597,50 +621,109 @@ static void method(void *arg, const struct symbol *s)
 				return;
 		}
 		m = lookup(map, 1);
-		if (!m)
+		if (!m) {
+			scan->error = -ENOSPC;
 			return;
+		}
 		if (!m->base) {
-			if (cuw_region_init(&m->jit, device, map->start, map->end - map->start))
+			rc = cuw_region_init(&m->jit, device, map->start, map->end - map->start);
+			if (rc) {
+				scan->error = rc;
 				return;
+			}
 			m->base = map->start;
 			m->end = map->end;
 			m->inode = map->inode;
 			m->seen = 1;
 		}
-		cuw_prologue(&m->jit, s->addr + off, s->size - off, code + off, n - off,
-			     scan->hotspot);
+		if (!m->pending.desc.code_size &&
+		    cuw_region_init(&m->pending, -1, m->base, m->end - m->base)) {
+			scan->error = -ENOMEM;
+			return;
+		}
+		rc = cuw_prologue(&m->pending, s->addr + off, s->size - off, code + off,
+				  n - off, scan->hotspot);
+		if (rc && rc != -EOPNOTSUPP) /* unrecognized prologues are normal */
+			scan->error = rc;
 		return;
 	}
 }
 
-static void refresh_jit(struct scan *scan)
+static int refresh_jit(struct scan *scan)
 {
 	char path[48];
-	int i;
+	size_t len[2] = { 0 };
+	uint8_t *files[2];
+	unsigned int i;
 
+	scan->scratch->used = 0;
+	scan->records = bump(scan->scratch, METHOD_BUCKETS * sizeof(*scan->records));
+	if (!scan->records)
+		return -ENOMEM;
+	memset(scan->records, 0, METHOD_BUCKETS * sizeof(*scan->records));
 	for (i = 0; i < 2; i++) {
-		size_t len;
-		uint8_t *p;
-
 		perf_path(path, syscall6(39, 0, 0, 0, 0, 0, 0), i);
-		p = file_bytes(path, &len);
-		if (p) {
-			jit_symbols(p, len, method, scan);
-			release(p, len);
+		files[i] = file_bytes(path, &len[i]);
+		if (files[i])
+			jit_symbols(files[i], len[i], remember_method, scan);
+	}
+	for (i = 0; i < METHOD_BUCKETS; i++) {
+		struct method_record *r;
+
+		for (r = scan->records[i]; r; r = r->next)
+			method(scan, &r->symbol);
+	}
+	for (i = 0; i < 2; i++)
+		release(files[i], len[i]);
+	for (i = 0; i < MAX_MODULES; i++) {
+		struct module *m = modules + i;
+
+		if (!m->jit.desc.code_size)
+			continue;
+		if (m->pending.desc.code_size) {
+			cuw_sync_jit(&m->jit, &m->pending);
+			cuw_region_close(&m->pending);
+		} else {
+			int rc = unload(m);
+
+			if (rc)
+				scan->error = rc;
 		}
 	}
+	return scan->error;
+}
+
+static int native_mapping(const struct scan *scan, unsigned int i)
+{
+	const struct mapping *m = scan->maps + i;
+
+	if (m->offset)
+		return 0;
+	if (contains(m->path, "[vdso]"))
+		return 1;
+	if (*m->path != '/' || !m->inode || contains(m->path, " (deleted)"))
+		return 0;
+	/* Wine may map PE .text anonymously when FileAlignment < 4096. */
+	if (contains(m->path, ".exe") || contains(m->path, ".dll") ||
+	    contains(m->path, ".EXE") || contains(m->path, ".DLL"))
+		return 1;
+	for (; i < scan->n; i++)
+		if (scan->maps[i].inode == m->inode && scan->maps[i].executable)
+			return 1;
+	return 0;
 }
 
 int cuw_refresh(void)
 {
 	struct arena a = { .size = SCRATCH_BYTES };
-	struct scan scan = { 0 };
-	unsigned int i, j;
+	struct scan scan = { .scratch = &a };
+	unsigned int i;
 	char *buf, *cursor;
-	int rc = -12;
+	uint8_t *selected;
+	int rc = -ENOMEM;
 
 	if (__atomic_test_and_set(&busy, __ATOMIC_ACQUIRE))
-		return -16;
+		return -EBUSY;
 	if (device < 0)
 		device = raw_open(CUW_DEVICE_PATH, 2);
 	if (device < 0) {
@@ -663,40 +746,35 @@ int cuw_refresh(void)
 	}
 	for (i = 0; i < MAX_MODULES; i++)
 		modules[i].seen = 0;
+	/* Keep selection outside the scratch space reset by each converter. */
+	a.size -= scan.n;
+	selected = a.data + a.size;
 	for (i = 0; i < scan.n; i++) {
 		struct mapping *m = scan.maps + i;
 
-		if (m->offset)
-			continue;
-		if (contains(m->path, "[vdso]")) {
-			load(m, &a);
-			continue;
-		}
-		if (*m->path != '/' || !m->inode || contains(m->path, " (deleted)"))
-			continue;
-		if (contains(m->path, ".exe") || contains(m->path, ".dll") ||
-		    contains(m->path, ".EXE") || contains(m->path, ".DLL")) {
-			/* Wine may map PE .text anonymously when FileAlignment < 4096. */
-			load(m, &a);
-			continue;
-		}
-		for (j = i; j < scan.n; j++)
-			if (scan.maps[j].inode == m->inode && scan.maps[j].executable) {
-				load(m, &a);
-				break;
-			}
+		selected[i] = native_mapping(&scan, i);
+		if (selected[i])
+			lookup(m, 0);
+		if (m->executable)
+			lookup(m, 1);
 	}
-	/* Probe both files directly. Node/libnode, LuaJIT, CoreCLR and other
-	 * perf producers need no loader-name heuristic (including static builds). */
-	refresh_jit(&scan);
-	rc = 0;
+	/* Release obsolete ranges before any potentially overlapping insertion. */
 	for (i = 0; i < MAX_MODULES; i++) {
-		if (modules[i].base && !modules[i].seen)
-			unload(&modules[i]);
-		rc += modules[i].table;
+		if (modules[i].base && !modules[i].seen) {
+			rc = unload(&modules[i]);
+			if (rc)
+				goto free;
+		}
 	}
+	for (i = 0; i < scan.n; i++)
+		if (selected[i])
+			load(scan.maps + i, &a);
+	rc = refresh_jit(&scan);
+	if (!rc)
+		for (i = 0; i < MAX_MODULES; i++)
+			rc += !!modules[i].table_id;
 free:
-	release(a.data, a.size);
+	release(a.data, SCRATCH_BYTES);
 	release(scan.maps, MAP_BYTES);
 	release(buf, MAP_BYTES);
 done:
@@ -728,47 +806,47 @@ void cuw_shutdown(void)
 	__atomic_clear(&busy, __ATOMIC_RELEASE);
 }
 
-int cuw_agent_once(void)
-{
-	return cuw_refresh();
-}
-
 void cuw_agent_loop(volatile uint32_t *stop_flag)
 {
 	struct raw_pollfd pfds[2];
-	uint8_t drain[256];
-	int nfds = 0;
+	uint8_t drain[4096];
+	int nfds = 0, pipe_idx = -1, watch_idx = -1;
 
 	ensure_event_pipe();
 	/* IN_CLOEXEC | IN_NONBLOCK = 0x80800 */
 	inotify_fd = (int)raw_inotify_init1(0x80800);
-	if (inotify_fd >= 0)
-		/* IN_MODIFY (0x2) | IN_MOVED_TO (0x80) | IN_CREATE (0x100) */
-		raw_inotify_add_watch(inotify_fd, "/tmp", 0x182);
+	/* IN_MODIFY | IN_MOVED_TO | IN_CREATE | IN_DELETE */
+	if (inotify_fd >= 0 && raw_inotify_add_watch(inotify_fd, "/tmp", 0x382) < 0) {
+		raw_close(inotify_fd);
+		inotify_fd = -1;
+	}
 
 	/* Initial scan & hook installation */
 	cuw_refresh();
 
 	if (ev_pipe[0] >= 0) {
+		pipe_idx = nfds;
 		pfds[nfds].fd = ev_pipe[0];
 		pfds[nfds].events = 1; /* POLLIN */
 		nfds++;
 	}
 	if (inotify_fd >= 0) {
+		watch_idx = nfds;
 		pfds[nfds].fd = inotify_fd;
 		pfds[nfds].events = 1; /* POLLIN */
 		nfds++;
 	}
 
 	while (!__atomic_load_n(stop_flag, __ATOMIC_ACQUIRE)) {
-		long ready = nfds ? raw_poll(pfds, (unsigned long)nfds, 500) : -1;
+		/* poll with zero descriptors still supplies the reconciliation timer. */
+		long ready = raw_poll(pfds, nfds, 500);
 
-		if (ready <= 0)
+		if (ready < 0)
 			continue;
-		if (ev_pipe[0] >= 0 && (pfds[0].revents & 1))
+		if (pipe_idx >= 0 && (pfds[pipe_idx].revents & 1))
 			while (raw_read(ev_pipe[0], drain, sizeof(drain)) > 0)
 				;
-		if (inotify_fd >= 0 && nfds > 1 && (pfds[1].revents & 1))
+		if (watch_idx >= 0 && (pfds[watch_idx].revents & 1))
 			while (raw_read(inotify_fd, drain, sizeof(drain)) > 0)
 				;
 		cuw_refresh();

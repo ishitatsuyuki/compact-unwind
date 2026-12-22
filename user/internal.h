@@ -36,6 +36,10 @@ static inline uint64_t little(const uint8_t *p, unsigned int n)
 	return v;
 }
 
+struct cuw_region;
+__attribute__((visibility("hidden")))
+void cuw_sync_jit(struct cuw_region *live, const struct cuw_region *next);
+
 struct builder {
 	struct cuw_conversion *out;
 	struct span *spans;

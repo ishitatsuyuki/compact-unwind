@@ -28,7 +28,6 @@ int cuw_prologue(struct cuw_region *region, uint64_t start, uint32_t size,
  * Returns the number of registered tables or a negative errno.
  */
 int cuw_refresh(void);
-int cuw_agent_once(void);
 /* Dedicated thread only. Keep stop_flag alive until the thread exits. */
 void cuw_agent_loop(volatile uint32_t *stop_flag) __attribute__((noreturn));
 int cuw_capture(struct cuw_unwind_self_req *trace);

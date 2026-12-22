@@ -47,13 +47,15 @@ static int schedule(void)
 
 int main(void)
 {
-	struct cuw_stack_switch_desc d = {
-		.kind = CUW_SWITCH_COROUTINE, .base_src = CUW_BASE_ABS_ADDR,
-		.abs_addr = (uintptr_t)&scheduler, .flags = CUW_SWITCH_F_HAS_FP,
+	struct cuw_interp_desc d = {
 		.ip_start = (uintptr_t)trampoline, .ip_end = (uintptr_t)trampoline + 64,
-		.ip_off = offsetof(ucontext_t, uc_mcontext.gregs[REG_RIP]),
-		.sp_off = offsetof(ucontext_t, uc_mcontext.gregs[REG_RSP]),
-		.fp_off = offsetof(ucontext_t, uc_mcontext.gregs[REG_RBP]),
+		.root_addr = (uintptr_t)&scheduler, .flags = CUW_INTERP_F_SWITCH, .nr_insns = 4,
+		.insns = {
+			{ CUW_BC_LOAD_U64, 0, 5, 0, offsetof(ucontext_t, uc_mcontext.gregs[REG_RIP]) },
+			{ CUW_BC_LOAD_U64, 1, 5, 0, offsetof(ucontext_t, uc_mcontext.gregs[REG_RSP]) },
+			{ CUW_BC_LOAD_U64, 2, 5, 0, offsetof(ucontext_t, uc_mcontext.gregs[REG_RBP]) },
+			{ CUW_BC_SWITCH, 0, 1, 2, 0 },
+		},
 	};
 	int fd, rc = prepare();
 
@@ -68,15 +70,15 @@ int main(void)
 		return 1;
 	makecontext(&coroutine, trampoline, 0);
 	fd = open(CUW_DEVICE_PATH, O_RDWR | O_CLOEXEC);
-	if (fd < 0 || ioctl(fd, CUW_IOC_REG_SWITCH, &d) < 0) {
-		perror("CUW_SWITCH_COROUTINE");
+	if (fd < 0 || ioctl(fd, CUW_IOC_REG_INTERP, &d) < 0) {
+		perror("CUW_IOC_REG_INTERP");
 		return 1;
 	}
 	rc = schedule() || result ||
 	     check_trace(&q, CUW_USED_TABLE | CUW_USED_STACK_SWITCH, expected, DEPTH + 3);
 	struct cuw_unreg_req u = { .id = d.id };
-	if (ioctl(fd, CUW_IOC_UNREG_SWITCH, &u) < 0) {
-		perror("CUW_IOC_UNREG_SWITCH");
+	if (ioctl(fd, CUW_IOC_UNREG_INTERP, &u) < 0) {
+		perror("CUW_IOC_UNREG_INTERP");
 		rc = 1;
 	}
 	close(fd);
