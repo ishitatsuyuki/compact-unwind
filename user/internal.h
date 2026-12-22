@@ -43,13 +43,23 @@ void cuw_sync_jit(struct cuw_region *live, const struct cuw_region *next);
 /* Internal cuw_row.reg marker, never written to an FRE. */
 #define CUW_ROW_STOP 2U
 
+static inline int same_rule(const struct cuw_row *a, const struct cuw_row *b)
+{
+	return a->reg == b->reg && a->ra == b->ra && a->cfa == b->cfa &&
+	       a->has_fp == b->has_fp && (!a->has_fp || a->fp == b->fp);
+}
+
 struct builder {
 	struct cuw_conversion *out;
+	struct cuw_row *rows;
+	struct run *runs;
+	uint32_t nr_rows, row_cap, nr_runs, run_cap, max_run;
 	struct span *spans;
 	struct descriptor *dict;
 	uint32_t *hash;
 	uint8_t *data;
-	uint32_t count, unique, used, capacity, slots, bytes;
+	uint32_t count, capacity;
+	uint32_t unique, slots, used, bytes, buckets;
 };
 
 int cuw_function(struct builder *b, struct cuw_row *r, unsigned int n,

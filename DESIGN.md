@@ -11,8 +11,8 @@ It demonstrates:
    nibble-packed stream of chunk lengths and descriptor indices. The kernel
    scans one page's stream and the selected descriptor's frame rows.
 2. **DWARF (`.eh_frame`) and PE (`.pdata`/`.xdata`) Conversion**: Userland conversion
-   of unmodified ELF binaries and Wine PE modules into `CUW3` tables with prologue/body/epilogue
-   chunking and CDE deduplication.
+   of unmodified ELF binaries and Wine PE modules into `CUW3` tables with two-round dynamic
+   programming and CDE deduplication.
 3. **Stack switches** use bounded interpreter bytecode for signal restorers,
    Wine dispatchers, Go goroutines and fibers.
 4. **Non-Binary-Search JIT Unwinding (NibbleMap)**: A standardized, GC-load-barrier-free
@@ -114,6 +114,15 @@ The page size is fixed at 4096 bytes regardless of the host page size.
 zero to `chunk_stream_size`, which includes page padding and excludes the
 alignment bytes before the CDEs.
 
+The converter mines repeated sequences of up to eight frame rows within
+each uninterrupted run of supported rules. Internal gaps must be under 24
+code bytes and row offsets must fit in one byte. Two rounds of integer
+dynamic programming minimize the estimated stream cost plus each sequence's
+share of its CDE and FRE bytes. The first round uses occurrence counts.
+The second uses the counts and frequency ranks of the selected sequences.
+After each round, unprofitable sequences drop out. Single rows remain
+available throughout and provide a fallback if mining runs out of memory.
+
 The converter splits every chunk at page boundaries, preserving all gaps
 and stops. A split inside a rule repeats that rule at offset zero on the
 next page. A rule starting exactly at the boundary takes effect immediately.
@@ -161,7 +170,7 @@ truncated entry, overlong chunk or pad before the target yields a miss.
   offsets in 1 or 2 bytes scaled by eight or 4 unscaled bytes.
 
 The 1021-bucket rule cache stores decoded rules. STOP returns directly.
-The agent stores converted tables under `/tmp/cuw-cache/v4-*.cuw3` and
+The agent stores converted tables under `/tmp/cuw-cache/v5-*.cuw3` and
 registers `code_end` as the code size. Earlier cache entries are ignored.
 
 ### 3.2 `CUW_JIT_NIBBLEMAP` (Non-Binary-Search, Zero GC Barrier)

@@ -101,13 +101,8 @@ static int row(struct frame *f, const struct state *s, uint32_t pc)
 		 s->fp_kind == UNKNOWN || r.cfa != s->cfa || r.ra != s->ra ||
 		 (r.has_fp && r.fp != s->fp))
 		r.reg = CUW_CFA_REG_INVALID;
-	if (f->nr) {
-		struct cuw_row *prev = &f->rows[f->nr - 1];
-
-		if (prev->reg == r.reg && prev->ra == r.ra && prev->cfa == r.cfa &&
-		    prev->has_fp == r.has_fp && (!r.has_fp || prev->fp == r.fp))
-			return 0;
-	}
+	if (f->nr && same_rule(&f->rows[f->nr - 1], &r))
+		return 0;
 	if (f->nr == f->capacity) {
 		struct cuw_conversion *out = f->builder.out;
 		struct cuw_row *p;

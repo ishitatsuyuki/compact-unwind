@@ -1,6 +1,16 @@
 // SPDX-License-Identifier: GPL-2.0-only
 #include "internal.h"
 
+#define MAX_M 8
+#define GAP_CAP 24
+#define SCALE 16
+#define INACTIVE UINT32_MAX
+
+struct run {
+	uint32_t row_off, nr_rows, end;
+	uint8_t flags;
+};
+
 struct span {
 	uint32_t start, end;
 	uint16_t idx;
@@ -8,7 +18,11 @@ struct span {
 
 struct descriptor {
 	struct cuw_cde cde;
-	uint32_t length, next, refs, rank;
+	uint32_t length, refs, rank;
+	union {
+		uint32_t next;
+		uint32_t overhead; /* scaled nibbles, after mining */
+	};
 };
 
 static int width(int32_t v)
@@ -27,49 +41,64 @@ static uint8_t *put(uint8_t *p, uint32_t v, unsigned int n)
 	return p;
 }
 
+static uint8_t *encode_fre(uint8_t *p, struct cuw_row r, uint32_t base, uint8_t type)
+{
+	int w, scale;
+
+	w = width(r.cfa);
+	if (width(r.ra) > w)
+		w = width(r.ra);
+	if (r.has_fp && width(r.fp) > w)
+		w = width(r.fp);
+	scale = w == CUW_OFF_S32_RAW ? 1 : 8;
+	p = put(p, r.pc - base, 1U << type);
+	*p++ = cuw_make_rule(r.reg, r.ra != -8, r.has_fp, 0, w);
+	p = put(p, r.cfa / scale, 1U << w);
+	if (r.ra != -8)
+		p = put(p, r.ra / scale, 1U << w);
+	if (r.has_fp)
+		p = put(p, r.fp / scale, 1U << w);
+	return p;
+}
+
 int cuw_encode(uint8_t *dest, const struct cuw_row *rows, unsigned int nr,
 	       uint8_t type)
 {
 	uint8_t *p = dest;
 	unsigned int i;
 
-	for (i = 0; i < nr; i++) {
-		struct cuw_row r = rows[i];
-		int w, scale;
-
-		w = width(r.cfa);
-		if (width(r.ra) > w)
-			w = width(r.ra);
-		if (r.has_fp && width(r.fp) > w)
-			w = width(r.fp);
-		scale = w == CUW_OFF_S32_RAW ? 1 : 8;
-		p = put(p, r.pc - rows->pc, 1U << type);
-		*p++ = cuw_make_rule(r.reg, r.ra != -8, r.has_fp, 0, w);
-		p = put(p, r.cfa / scale, 1U << w);
-		if (r.ra != -8)
-			p = put(p, r.ra / scale, 1U << w);
-		if (r.has_fp)
-			p = put(p, r.fp / scale, 1U << w);
-	}
+	for (i = 0; i < nr; i++)
+		p = encode_fre(p, rows[i], rows->pc, type);
 	return p - dest;
 }
 
-static void *grow(struct builder *b, void *old, size_t used, size_t total)
+static void *alloc(struct builder *b, size_t size)
 {
-	struct cuw_conversion *out = b->out;
-	void *p = out->alloc(out->opaque, total);
+	return b->out->alloc(b->out->opaque, size);
+}
 
-	if (p && used)
-		copy_bytes(p, old, used);
+/* Keep the old capacity usable if mining has to abandon a resize. */
+static void *grow(struct builder *b, void *old, uint32_t used, uint32_t *capacity,
+		  size_t width, uint32_t extra)
+{
+	uint32_t n;
+	void *p;
+
+	if (*capacity > (UINT32_MAX - extra) / 2)
+		return NULL;
+	n = 2 * *capacity + extra;
+	p = alloc(b, n * width);
+	if (p) {
+		copy_bytes(p, old, used * width);
+		*capacity = n;
+	}
 	return p;
 }
 
 static int add_span(struct builder *b, uint32_t start, uint32_t end, uint16_t idx)
 {
 	if (b->count == b->capacity) {
-		b->capacity = 2 * b->capacity + 256;
-		b->spans = grow(b, b->spans, b->count * sizeof(*b->spans),
-				b->capacity * sizeof(*b->spans));
+		b->spans = grow(b, b->spans, b->count, &b->capacity, sizeof(*b->spans), 256);
 		if (!b->spans)
 			return -1;
 	}
@@ -77,61 +106,95 @@ static int add_span(struct builder *b, uint32_t start, uint32_t end, uint16_t id
 	return 0;
 }
 
+/* The same storage serves as hash buckets during interning and as a
+ * ranking heap once the dictionary closes. No live links need rehashing.
+ */
+static int init_hash(struct builder *b, uint32_t min)
+{
+	uint32_t i, size = 256;
+
+	while (size < min) {
+		if (size > UINT32_MAX / 2)
+			return -1;
+		size *= 2;
+	}
+	if (size > b->buckets) {
+		uint32_t *p = alloc(b, size * sizeof(*p));
+
+		if (!p)
+			return -1;
+		b->hash = p;
+		b->buckets = size;
+	}
+	for (i = 0; i < b->buckets; i++)
+		b->hash[i] = 0;
+	return 0;
+}
+
+static uint32_t hash_bytes(uint32_t hash, const uint8_t *p, const uint8_t *end)
+{
+	while (p < end)
+		hash = (hash ^ *p++) * 16777619U;
+	return hash;
+}
+
+/* Mining and final page splitting intern independently. IDs are
+ * one-based so zero can mark both an empty bucket and allocation failure.
+ */
+static uint32_t intern(struct builder *b, uint32_t hash, const uint8_t *p,
+		       uint32_t len, uint32_t n, uint8_t flags)
+{
+	struct descriptor *d;
+	uint32_t idx, bucket = hash & (b->buckets - 1);
+
+	for (idx = b->hash[bucket]; idx; idx = d->next) {
+		d = &b->dict[idx - 1];
+		if (d->length == len && d->cde.nr_fres == n && d->cde.flags == flags &&
+		    equal(b->data + d->cde.fre_off, p, len)) {
+			d->refs++;
+			return idx;
+		}
+	}
+	if (b->unique == b->slots) {
+		d = grow(b, b->dict, b->unique, &b->slots, sizeof(*d), 64);
+		if (!d)
+			return 0;
+		b->dict = d;
+	}
+	if (len > b->bytes - b->used) {
+		uint8_t *data = grow(b, b->data, b->used, &b->bytes, 1, len + 1024);
+
+		if (!data)
+			return 0;
+		b->data = data;
+	}
+	d = &b->dict[b->unique++];
+	*d = (struct descriptor){
+		.cde = { b->used, n, CUW_FRE_ADDR_U8, flags },
+		.length = len, .next = b->hash[bucket], .refs = 1
+	};
+	copy_bytes(b->data + b->used, p, len);
+	b->used += len;
+	b->hash[bucket] = b->unique;
+	return b->unique;
+}
+
+/* One U8 address, one rule byte and at most three raw 32-bit offsets. */
+#define MAX_FRE_BYTES 14
+
 static int encode_chunk(struct builder *b, struct cuw_row *r, uint32_t n,
 			uint32_t end, uint8_t flags)
 {
-	uint32_t last = r[n - 1].pc - r->pc;
-	uint8_t type = last > 255;
-	uint32_t hash = flags * 3 + type, len, i, idx;
-	struct descriptor *d;
-	uint8_t *p;
+	uint8_t data[MAX_M * MAX_FRE_BYTES];
+	uint32_t len, hash, idx;
 
-	if (!b->hash) {
-		b->hash = grow(b, NULL, 0, 65536 * sizeof(*b->hash));
-		if (!b->hash)
-			return -1;
-		for (i = 0; i < 65536; i++)
-			b->hash[i] = 0;
-	}
-	if (n > UINT16_MAX || b->used > (UINT32_MAX - n * 17 - 1024) / 2)
+	if (n > MAX_M || r[n - 1].pc - r->pc > UINT8_MAX)
 		return -1;
-	if (b->used + n * 17 > b->bytes) {
-		b->bytes = b->used * 2 + n * 17 + 1024;
-		b->data = grow(b, b->data, b->used, b->bytes);
-		if (!b->data)
-			return -1;
-	}
-	p = b->data + b->used;
-	len = cuw_encode(p, r, n, type);
-	for (i = 0; i < len; i++)
-		hash = (hash ^ p[i]) * 16777619U;
-	hash &= 65535;
-	for (idx = b->hash[hash]; idx; idx = d->next) {
-		d = &b->dict[idx - 1];
-		if (d->length == len && d->cde.nr_fres == n &&
-		    d->cde.fre_type == type && d->cde.flags == flags &&
-		    equal(b->data + d->cde.fre_off, p, len))
-			break;
-	}
-	if (!idx) {
-		if (b->unique == CUW_CDE_STOP)
-			return -1;
-		if (b->unique == b->slots) {
-			b->slots = b->slots * 2 + 64;
-			b->dict = grow(b, b->dict, b->unique * sizeof(*d),
-				       b->slots * sizeof(*d));
-			if (!b->dict)
-				return -1;
-		}
-		d = &b->dict[b->unique++];
-		*d = (struct descriptor){
-			.cde = { b->used, n, type, flags },
-			.length = len, .next = b->hash[hash]
-		};
-		b->used += len;
-		idx = b->hash[hash] = b->unique;
-	}
-	b->dict[idx - 1].refs++;
+	len = cuw_encode(data, r, n, CUW_FRE_ADDR_U8);
+	hash = hash_bytes(flags, data, data + len);
+	idx = intern(b, hash, data, len, n, flags);
+	if (!idx || idx > CUW_CDE_STOP)
+		return -1;
 	return add_span(b, r->pc, end, idx - 1);
 }
 
@@ -170,42 +233,57 @@ static int chunk(struct builder *b, struct cuw_row *r, uint32_t n,
 	return 0;
 }
 
-/* The longest stable interval is the body. Unrepresentable rows break
- * the function into independent runs, leaving explicit gaps at finish.
- */
+static int append_row(struct builder *b, const struct cuw_row *row)
+{
+	if (b->nr_rows == b->row_cap) {
+		b->rows = grow(b, b->rows, b->nr_rows, &b->row_cap, sizeof(*b->rows), 256);
+		if (!b->rows)
+			return -1;
+	}
+	b->rows[b->nr_rows++] = *row;
+	return 0;
+}
+
+static int add_run(struct builder *b, uint32_t start, uint32_t end, uint8_t flags)
+{
+	uint32_t n = b->nr_rows - start;
+
+	if (b->nr_runs == b->run_cap) {
+		b->runs = grow(b, b->runs, b->nr_runs, &b->run_cap, sizeof(*b->runs), 64);
+		if (!b->runs)
+			return -1;
+	}
+	b->runs[b->nr_runs++] = (struct run){ start, n, end, flags };
+	if (n > b->max_run)
+		b->max_run = n;
+	return 0;
+}
+
 int cuw_function(struct builder *b, struct cuw_row *r, unsigned int n,
 		 uint32_t end, uint8_t flags)
 {
-	unsigned int i = 0, start, body, longest, len;
+	uint32_t i, start = b->nr_rows;
 
 	b->out->functions++;
-	while (i < n) {
-		if (r[i].reg > CUW_CFA_REG_FP) {
-			if (r[i].reg == CUW_ROW_STOP &&
-			    chunk(b, r + i, 1, i + 1 < n ? r[i + 1].pc : end, flags))
+	for (i = 0; i < n; i++) {
+		uint32_t next = i + 1 < n ? r[i + 1].pc : end;
+
+		if (r[i].pc >= next)
+			continue;
+		if (r[i].reg <= CUW_CFA_REG_FP) {
+			if (start != b->nr_rows && same_rule(&b->rows[b->nr_rows - 1], &r[i]))
+				continue;
+			if (append_row(b, &r[i]))
 				return -1;
-			i++;
 			continue;
 		}
-		start = body = i;
-		longest = 0;
-		while (i < n && r[i].reg <= CUW_CFA_REG_FP) {
-			len = (i + 1 < n ? r[i + 1].pc : end) - r[i].pc;
-			if (len > longest) {
-				longest = len;
-				body = i;
-			}
-			i++;
-		}
-		if (body > start && chunk(b, r + start, body - start, r[body].pc, flags))
+		if (start != b->nr_rows && add_run(b, start, r[i].pc, flags))
 			return -1;
-		if (chunk(b, r + body, 1, body + 1 < n ? r[body + 1].pc : end, flags))
-			return -1;
-		if (i > body + 1 && chunk(b, r + body + 1, i - body - 1,
-					 i < n ? r[i].pc : end, flags))
+		start = b->nr_rows;
+		if (r[i].reg == CUW_ROW_STOP && chunk(b, &r[i], 1, next, flags))
 			return -1;
 	}
-	return 0;
+	return start == b->nr_rows ? 0 : add_run(b, start, end, flags);
 }
 
 static void sift(struct span *v, uint32_t i, uint32_t n)
@@ -232,13 +310,21 @@ static int colder(const struct descriptor *d, uint32_t a, uint32_t b)
 	return d[a].refs != d[b].refs ? d[a].refs < d[b].refs : a > b;
 }
 
-static void rank_cdes(struct builder *b)
+static int rank_cdes(struct builder *b)
 {
-	uint32_t *heap = b->hash, n = b->unique, i;
+	uint32_t *heap, n = 0, i;
 	struct descriptor *d = b->dict;
 
-	for (i = 0; i < n; i++) {
-		uint32_t j = i;
+	if (b->unique > b->buckets && init_hash(b, b->unique))
+		return -1;
+	heap = b->hash;
+	for (i = 0; i < b->unique; i++) {
+		uint32_t j;
+
+		/* Unused singletons remain eligible for the next round. */
+		if (!d[i].refs && d[i].cde.nr_fres > 1)
+			continue;
+		j = n++;
 
 		while (j && colder(d, i, heap[(j - 1) / 2])) {
 			heap[j] = heap[(j - 1) / 2];
@@ -259,6 +345,217 @@ static void rank_cdes(struct builder *b)
 		}
 		heap[i] = last;
 	}
+	return 0;
+}
+
+/* Cache the dictionary IDs for both rounds. A zero terminates a short
+ * list. The hash buckets and collision links are free for reuse afterwards.
+ */
+struct matches {
+	uint32_t id[MAX_M];
+};
+
+static int mine_run(struct builder *b, struct matches *matches, const struct run *run)
+{
+	const struct cuw_row *r = b->rows + run->row_off;
+	uint32_t i, m;
+
+	for (i = 0; i < run->nr_rows; i++) {
+		uint8_t data[MAX_M * MAX_FRE_BYTES], *p = data;
+		uint32_t hash = run->flags;
+
+		for (m = 0; m < MAX_M && m < run->nr_rows - i; m++) {
+			const struct cuw_row *row = &r[i + m];
+			uint8_t *prev = p;
+
+			if (m && (row->pc - row[-1].pc >= GAP_CAP ||
+				  row->pc - r[i].pc > UINT8_MAX))
+				break;
+			p = encode_fre(p, *row, r[i].pc, CUW_FRE_ADDR_U8);
+			hash = hash_bytes(hash, prev, p);
+			matches[i].id[m] = intern(b, hash, data, p - data, m + 1, run->flags);
+			if (!matches[i].id[m])
+				return -1;
+		}
+		if (m < MAX_M)
+			matches[i].id[m] = 0;
+	}
+	return 0;
+}
+
+static uint32_t stream_nibbles(uint32_t rank, uint32_t span)
+{
+	if (span <= 128 && rank < 16)
+		return 3;
+	if ((span <= 1024 && rank < 256) || rank < 16)
+		return 5;
+	return 8;
+}
+
+static uint32_t dict_nibbles(const struct descriptor *d)
+{
+	return 16 + 2 * d->length;
+}
+
+static void filter_patterns(struct builder *b)
+{
+	uint32_t i;
+
+	for (i = 0; i < b->unique; i++) {
+		struct descriptor *d = &b->dict[i];
+		uint32_t m = d->cde.nr_fres;
+
+		if (m > 1 && (d->refs < 3 || dict_nibbles(d) > 4ULL * d->refs * (m - 1)))
+			d->refs = 0;
+	}
+}
+
+/* refs starts as the raw occurrence count. Each pass consumes those
+ * counts for pricing, then backtracking fills in the actual usage.
+ */
+static int price_patterns(struct builder *b, int prune)
+{
+	uint32_t i;
+
+	if (rank_cdes(b))
+		return -1;
+	for (i = 0; i < b->unique; i++) {
+		struct descriptor *d = &b->dict[i];
+		uint64_t refs = d->refs, cost = dict_nibbles(d);
+		uint32_t m = d->cde.nr_fres;
+
+		d->refs = 0;
+		if (m == 1)
+			d->overhead = 0;
+		else if (!refs || (prune && cost + refs * stream_nibbles(d->rank, 1) >= refs * m * 4))
+			d->overhead = INACTIVE;
+		else
+			d->overhead = cost * SCALE / refs;
+	}
+	return 0;
+}
+
+struct step {
+	uint64_t cost;
+	uint32_t id;
+};
+
+static void segment_run(struct builder *b, const struct run *run, struct step *dp,
+			const struct matches *matches, uint8_t *lengths)
+{
+	const struct cuw_row *r = b->rows + run->row_off;
+	uint32_t i, m, n = run->nr_rows;
+
+	dp[0].cost = 0;
+	for (i = 1; i <= n; i++)
+		dp[i].cost = UINT64_MAX;
+	for (i = 0; i < n; i++) {
+		for (m = 0; m < MAX_M && matches[i].id[m]; m++) {
+			uint32_t id = matches[i].id[m], next = i + m + 1;
+			const struct descriptor *d = &b->dict[id - 1];
+			uint32_t end;
+			uint64_t cost;
+
+			if (d->overhead == INACTIVE)
+				continue;
+			end = next == n ? run->end : r[next].pc;
+			cost = dp[i].cost + d->overhead +
+			       SCALE * stream_nibbles(d->rank, end - r[i].pc);
+			if (cost < dp[next].cost)
+				dp[next] = (struct step){ cost, id };
+		}
+	}
+	for (i = n; i;) {
+		uint32_t id = dp[i].id;
+		struct descriptor *d = &b->dict[id - 1];
+
+		d->refs++;
+		i -= d->cde.nr_fres;
+		lengths[i] = d->cde.nr_fres;
+	}
+}
+
+static uint8_t *split_runs(struct builder *b, struct matches *matches)
+{
+	struct step *dp;
+	uint8_t *lengths;
+	uint32_t i, round;
+
+	if (init_hash(b, b->nr_rows))
+		return NULL;
+	dp = alloc(b, (b->max_run + 1) * sizeof(*dp));
+	if (!dp)
+		return NULL;
+	lengths = alloc(b, b->nr_rows);
+	if (!lengths)
+		return NULL;
+	for (i = 0; i < b->nr_runs; i++) {
+		const struct run *run = &b->runs[i];
+
+		if (mine_run(b, matches + run->row_off, run))
+			return NULL;
+	}
+	filter_patterns(b);
+	if (price_patterns(b, 0))
+		return NULL;
+	for (round = 0; round < 2; round++) {
+		for (i = 0; i < b->nr_runs; i++) {
+			const struct run *run = &b->runs[i];
+
+			segment_run(b, run, dp, matches + run->row_off, lengths + run->row_off);
+		}
+		if (price_patterns(b, 1))
+			return NULL;
+	}
+
+	/* Replace each rejected segment with its constituent single rows. */
+	for (i = 0; i < b->nr_rows;) {
+		uint32_t n = lengths[i], id = matches[i].id[n - 1];
+
+		if (b->dict[id - 1].overhead == INACTIVE) {
+			uint32_t j;
+
+			for (j = 0; j < n; j++)
+				lengths[i + j] = 1;
+		}
+		i += n;
+	}
+	return lengths;
+}
+
+static int emit_runs(struct builder *b)
+{
+	struct matches *matches = alloc(b, b->nr_rows * sizeof(*matches));
+	uint8_t *lengths = matches ? split_runs(b, matches) : NULL;
+	size_t capacity = b->nr_rows * sizeof(*matches) / sizeof(*b->spans);
+	uint32_t i;
+
+	/* Recycle the candidate storage even on the single-row fallback.
+	 * Only STOP spans have been emitted so far.
+	 */
+	if (matches && capacity > b->capacity) {
+		copy_bytes(matches, b->spans, b->count * sizeof(*b->spans));
+		b->spans = (void *)matches;
+		b->capacity = capacity > UINT32_MAX ? UINT32_MAX : capacity;
+	}
+	b->unique = b->used = 0;
+	if (init_hash(b, 256))
+		return -1;
+	for (i = 0; i < b->nr_runs; i++) {
+		const struct run *run = &b->runs[i];
+		struct cuw_row *r = b->rows + run->row_off;
+		uint32_t j = 0;
+
+		while (j < run->nr_rows) {
+			uint32_t n = lengths ? lengths[run->row_off + j] : 1;
+			uint32_t end = j + n == run->nr_rows ? run->end : r[j + n].pc;
+
+			if (chunk(b, r + j, n, end, run->flags))
+				return -1;
+			j += n;
+		}
+	}
+	return 0;
 }
 
 struct writer {
@@ -304,7 +601,7 @@ static void emit(struct writer *w, uint32_t start, uint32_t end, uint16_t idx)
 int cuw_finish(struct builder *b)
 {
 	struct cuw_conversion *out = b->out;
-	struct span *s = b->spans;
+	struct span *s;
 	struct cuw_table_hdr *h;
 	struct writer w;
 	struct cuw_cde *d;
@@ -312,6 +609,9 @@ int cuw_finish(struct builder *b)
 	uint32_t pages, *dir, refs = 0;
 	uint64_t size;
 
+	if (b->nr_runs && emit_runs(b))
+		return -1;
+	s = b->spans;
 	if (!b->count)
 		return -1;
 	for (i = b->count / 2; i; i--)
@@ -334,13 +634,15 @@ int cuw_finish(struct builder *b)
 	       (2ULL * b->count + pages - 1) * 4 + b->unique * sizeof(*d) + b->used;
 	if (size > UINT32_MAX)
 		return -1;
-	h = out->alloc(out->opaque, size);
+	/* The collected rows are dead once all page spans are encoded. */
+	h = size <= b->row_cap * sizeof(*b->rows) ? (void *)b->rows : alloc(b, size);
 	if (!h)
 		return -1;
 	dir = (void *)(h + 1);
 	w = (struct writer){ .base = (void *)(dir + pages + 1), .dir = dir };
 	w.p = w.base;
-	rank_cdes(b);
+	if (rank_cdes(b))
+		return -1;
 	for (i = 0; i < b->count; i++) {
 		uint16_t idx = s[i].idx;
 

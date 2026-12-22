@@ -187,18 +187,50 @@ def main():
         assert r[4132] == r[4097] and r[4133][1] == 24
         assert r[4134] == STOP and r[4135] == r[4133] and r[4136][3] is None
 
-        # The second prologue FRE lies on the next page. The body spans >8 KiB.
+        # One-off sequences stay as individual FREs, including across pages.
         chunks, r = convert(elf(PAGE-2, 2*PAGE+16, bytes.fromhex("43 0e 10 42 0e 18")))
-        assert [pc for pc, _ in chunks] == [0, PAGE-2, PAGE, PAGE+3, 2*PAGE, 3*PAGE]
+        assert [pc for pc, _ in chunks] == [0, PAGE-2, PAGE, PAGE+1, PAGE+3, 2*PAGE, 3*PAGE]
         assert r[PAGE] == r[PAGE-2] and r[PAGE-2][1] == 8
         assert r[PAGE+1][1] == 16 and r[PAGE+3][1] == 24
         assert chunks[-1][1] == chunks[-2][1] == chunks[-3][1]
         assert r[2*PAGE] == r[3*PAGE] == r[PAGE+3]
 
-        # The epilogue continues on the final page with a rebased first row.
-        chunks, r = convert(elf(PAGE-64, 68, bytes.fromhex("7e 0e 10 43 0e 18")))
-        assert [pc for pc, _ in chunks] == [0, PAGE-64, PAGE-2, PAGE]
+        # A frequent two-row suffix starts 62 bytes into the function.
+        # Its first instance straddles a page and needs a rebased first row.
+        program = bytes.fromhex("7e 0e 10 43 0e 18")
+        extra = [(PAGE+4+i*68, 68, program) for i in range(16)]
+        chunks, r = convert(elf(PAGE-64, 68, program, extra))
+        assert [pc for pc, _ in chunks[:4]] == [0, PAGE-64, PAGE-2, PAGE]
         assert r[PAGE] == r[PAGE-2] and r[PAGE+1][1] == 24
+        for pc, _, _ in extra:
+            assert r[pc+62] == r[PAGE] and r[pc+65] == r[PAGE+1]
+        assert [pc for pc, _ in chunks[4:]] == [p for pc, _, _ in extra for p in (pc, pc+62)]
+
+        # A 23-byte gap is eligible, a 24-byte gap forces a split.
+        for gap in (23, 24):
+            program = bytes([0x40 + gap, 0x0e, 16])
+            extra = [(i*32, 32, program) for i in range(1, 16)]
+            chunks, r = convert(elf(0, 32, program, extra))
+            assert len(chunks) == (16 if gap == 23 else 32)
+            assert all(r[i*32+gap][1] == 16 for i in range(16))
+
+        # Mine the same eight-row prefix even when the final CFA varies.
+        prefix = b"".join(bytes([0x57, 0x0e, i*8]) for i in range(2, 9))
+        extra = [(i*192, 192, prefix + bytes([0x58, 0x0e, 72+i])) for i in range(1, 16)]
+        chunks, r = convert(elf(0, 192, prefix + bytes.fromhex("58 0e 48"), extra))
+        assert [pc for pc, _ in chunks] == [i*192+j for i in range(16) for j in (0, 185)]
+        assert all(idx == 0 for _, idx in chunks[::2])
+        for i in range(16):
+            assert [r[i*192+j*23][1] for j in range(8)] == list(range(8, 65, 8))
+            assert r[i*192+185][1] == 72+i
+
+        # The pair occurs 16 times, but only four uses remain once the
+        # longer triple wins. Those four no longer pay for a separate CDE.
+        triple = bytes.fromhex("41 0e 10 41 0e 18")
+        extra = [(i*8, 8, triple if i < 12 else triple[:3]) for i in range(1, 16)]
+        chunks, r = convert(elf(0, 8, triple, extra))
+        assert chunks[:12] == [(i*8, 0) for i in range(12)]
+        assert [pc for pc, _ in chunks[12:]] == [i*8+j for i in range(12, 16) for j in (0, 1)]
 
         # An oversized prologue must split at a row, preserving both CFAs.
         advance = b"\x04" + pack("<I", PAGE)

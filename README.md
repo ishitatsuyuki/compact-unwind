@@ -10,7 +10,7 @@ of Linux's deferred user-space unwinding infrastructure (`CONFIG_UNWIND_USER=y`)
   low nibble first. Explicit gaps allow frame-pointer fallback. An undefined
   return address stops the walk.
 - **DWARF & PE Conversion**: Pure-C ELF64 `.eh_frame` and PE64 `.pdata`/`.xdata`
-  converters with prologue/body/epilogue chunking and CDE deduplication.
+  converters with two-round dynamic programming and CDE deduplication.
 - **Stack switches** use bounded interpreter bytecode for `sigaltstack`
   (`__restore_rt`), Wine PE↔Unix dispatchers, Go goroutines and fibers.
 - **JIT unwinding (`CUW_JIT_NIBBLEMAP`)** finds method starts in O(1) time.
@@ -72,7 +72,7 @@ times the stream byte count divided by the entry count, including page
 padding in the numerator and gaps and stops in the denominator.
 
 The agent caches file-backed tables
-under `/tmp/cuw-cache/v4-*.cuw3`, keyed by ELF GNU Build-ID or file content
+under `/tmp/cuw-cache/v5-*.cuw3`, keyed by ELF GNU Build-ID or file content
 hash and published by atomic rename. Older table versions are rejected.
 
 Rebuild the kernel module, agent and any other JIT publishers together.
