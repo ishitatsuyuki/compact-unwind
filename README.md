@@ -5,12 +5,14 @@ of Linux's deferred user-space unwinding infrastructure (`CONFIG_UNWIND_USER=y`)
 
 ## Features
 
-- **CUW4** indexes self-contained 4 KiB code pages. Each page packs chunk lengths
-  and frequency-ranked descriptor indices into 12, 16, 20, 24 or 32 bits,
-  low nibble first. Gaps of up to 16 bytes use just 8 bits. Gaps allow
-  frame-pointer fallback. An undefined return address stops the walk.
-  Most single-row rules fit inside the 8-byte descriptor, skipping the
-  separate frame row read and scan on a rule cache miss. See the
+- **CUW4** (version 8) indexes self-contained power-of-two code blocks
+  (`block_shift` in `8..12`, i.e., 256 B–4 KiB, auto-selected per binary).
+  Each block packs chunk lengths and frequency-ranked descriptor indices
+  into 12, 16, 20, 24 or 32 bits, low nibble first. Gaps of up to 16 bytes
+  use just 8 bits. Gaps allow frame-pointer fallback; an undefined return
+  address stops the walk. Most single-row rules (including `>= 64 B` function
+  bodies) fit inside the 8-byte `struct cuw_cde`, skipping `fre_data` and the
+  FRE scan on a rule cache miss. See the
   [CUW4 layout](DESIGN.md#31-cuw4-compact-unwind-table).
 - **DWARF & PE Conversion**: Pure-C ELF64 `.eh_frame` and PE64 `.pdata`/`.xdata`
   converters with two-round dynamic programming and CDE deduplication.
@@ -25,9 +27,10 @@ of Linux's deferred user-space unwinding infrastructure (`CONFIG_UNWIND_USER=y`)
   counters support lock-free updates without GC load barriers. The agent
   supports non-FP code from OpenJDK 21 HotSpot and .NET 10 RyuJIT.
 - **Fast Kernel Engine**: Tracks minimal registers (`{ip, sp, fp}` on x86-64),
-  caches per-`mm` regions across consecutive frames, and uses a lock-free
-  4096-set, two-way rule cache with generation-based
-  invalidation.
+  uses lockless RCU `maple_tree` region lookup with a 2-slot per-walk table
+  cache (`walk.tables[2]`), a lock-free per-CPU 4096-set, two-way rule cache
+  with generation-based invalidation, and a batched SMAP direct-scan fast path
+  with bounded work (`CUW_MAX_BLOCK_CHUNKS = 512`, `CUW_MAX_FRES = 512`).
 - **Out-of-Tree Wiring**: Enabled-by-default `ftrace` `IPMODIFY` interposition
   on `unwind_user()` so stock `perf` deferred unwind mode and other
   `defer_callchain` profilers automatically use `compact_unwind` for registered
@@ -69,13 +72,13 @@ make bpf   # generates bpf/vmlinux.h from /sys/kernel/btf/vmlinux and builds bpf
 user/cuw_convert user/cuw_agent.so /tmp/agent.cuw4
 ```
 
-The summary reports the total table size, page count, packed stream size,
-entry count and descriptor deduplication ratio. Bits per entry equals eight
-times the stream byte count divided by the entry count, including page
-padding in the numerator and gaps and stops in the denominator.
+The summary reports the total table size, block count (`nr_blocks`), packed
+stream size, entry count and descriptor deduplication ratio. Bits per entry
+equals eight times the stream byte count divided by the entry count, including
+block padding in the numerator and gaps and stops in the denominator.
 
 The agent caches file-backed tables
-under `/tmp/cuw-cache/v6-*.cuw4`, keyed by ELF GNU Build-ID or file content
+under `/tmp/cuw-cache/v11-*.cuw4`, keyed by ELF GNU Build-ID or file content
 hash and published by atomic rename. Older table versions are rejected.
 
 Rebuild the kernel module, converter, agent and any JIT publishers together.

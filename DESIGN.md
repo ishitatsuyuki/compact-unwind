@@ -7,10 +7,11 @@ runtime/profiler prototype built on top of Linux's deferred user-space unwinding
 infrastructure (`kernel/unwind/deferred.c`, `CONFIG_UNWIND_USER=y`).
 
 It demonstrates:
-1. **Compact Unwind Table (`CUW4`)** uses a 4 KiB page directory and a
-   nibble-packed stream of chunk lengths and descriptor indices. The kernel
-   scans one page's stream and reads an 8-byte descriptor. Common single
-   rules fit entirely in the descriptor.
+1. **Compact Unwind Table (`CUW4`, version 8)** uses a flexible power-of-two
+   block directory (`block_shift` in `8..12`, 256 B–4 KiB) and a nibble-packed
+   stream of chunk lengths and descriptor indices. The kernel scans one block's
+   stream and reads an 8-byte `struct cuw_cde`. Common single rules fit
+   entirely in the descriptor.
 2. **DWARF (`.eh_frame`) and PE (`.pdata`/`.xdata`) Conversion**: Userland conversion
    of unmodified ELF binaries and Wine PE modules into `CUW4` tables with two-round dynamic
    programming and CDE deduplication.
@@ -46,14 +47,14 @@ It demonstrates:
                                 v
 +-------------------------------------------------------------------+
 | Out-of-Tree DKMS Kernel Module: compact_unwind.ko                 |
-|  - Per-mm unwind registry (rhashtable/xarray + mmu_notifier)      |
+|  - Per-mm unwind registry (RCU maple_tree + xarray + mmu_notifier)  |
 |    * CUW4 tables (copied header, user-mapped sections)            |
 |    * Stack-switch programs (sigaltstack, Wine, Go, fibers)       |
 |    * JIT NibbleMap regions (user-space native mmap, zero GC)      |
 |  - Core unwinder engine: cuw_unwind_current(entries, max_entries) |
 |    1. Check stack-switch programs for ip in [ip_start, ip_end)    |
 |    2. Check JIT NibbleMap regions (O(1) method-start lookup)      |
-|    3. Check CUW4 tables (page directory -> chunk -> CDE or STOP)  |
+|    3. Check CUW4 tables (block_dir -> chunk -> CDE or STOP)       |
 |    4. Fallback to frame-pointer unwinding if enabled              |
 |  - Wiring:                                                        |
 |    * BPF kfunc: bpf_cuw_unwind_user(u64 *buf, u32 buf__sz)        |
@@ -98,46 +99,54 @@ the operator.
 ### 3.1 `CUW4` Compact Unwind Table
 
 The 48-byte `struct cuw_table_hdr` identifies the format with magic
-`0x34575543` and version 4. It records the architecture, total byte size,
-section sizes or counts, and byte offsets from the start of the table.
-The table covers `[0, code_end)` relative to the registered `code_base`.
-The exclusive `u32 code_end` must be positive and fit within `code_size`.
+`0x34575543` and version 8. It records `u8 arch`, `u8 block_shift`, total
+byte size, section sizes or counts, and byte offsets from the start of the
+table. The table covers `[0, code_end)` relative to the registered
+`code_base`. The exclusive `u32 code_end` must be positive and fit within
+`code_size`.
 
 | Section | Layout | Meaning |
 | --- | --- | --- |
-| Page directory | `u32 page_dir[nr_pages + 1]` at 4-byte aligned `page_dir_off` | Byte offsets relative to `chunk_stream_off` |
-| Chunk stream | `chunk_stream_size` bytes at `chunk_stream_off` | One byte-aligned stream per 4 KiB code page |
+| Block directory | `u32 block_dir[nr_blocks + 1]` at 4-byte aligned `block_dir_off` | Byte offsets relative to `chunk_stream_off` |
+| Chunk stream | `chunk_stream_size` bytes at `chunk_stream_off` | One byte-aligned stream per `1 << block_shift` code block |
 | CDEs | 8 bytes each at 4-byte aligned `cdes_off` | A single inline rule or a reference to frame rows |
 | Frame row entries (FREs) | `fre_data_size` bytes at `fre_data_off` | Chunk-relative address, rule byte, CFA offset and optional RA and FP offsets |
 
-The page size is fixed at 4096 bytes regardless of the host page size.
-`nr_pages = ((code_end - 1) >> 12) + 1`. Directory offsets increase from
-zero to `chunk_stream_size`, which includes page padding and excludes the
-alignment bytes before the CDEs.
+`block_shift` must be in `[CUW_BLOCK_SHIFT_MIN, CUW_BLOCK_SHIFT_MAX]`
+(`8..12`, i.e., 256 B–4 KiB) and `nr_blocks = ((code_end - 1) >> block_shift) + 1`.
+Directory offsets increase from `block_dir[0] = 0` to
+`block_dir[nr_blocks] = chunk_stream_size`, which includes block padding and
+excludes the alignment bytes before the CDEs. The encoder auto-selects the
+finest `block_shift` in `[10..12]` whose directory stays within one third of
+the estimated chunk stream, and drops to `9` (512 B) if any block could exceed
+`CUW_MAX_BLOCK_CHUNKS` (`512`).
 
 The converter mines repeated sequences of up to eight frame rows within
 each uninterrupted run of supported rules. Internal gaps must be under 24
-code bytes and row offsets must fit in one byte. Two rounds of integer
-dynamic programming minimize the estimated stream cost plus each sequence's
-share of its CDE and FRE bytes. The first round uses occurrence counts.
-The second uses the counts and frequency ranks of the selected sequences.
-Both rounds price each span at 3, 4, 5, 6 or 8 nibbles using its current
-rank and length. Single rows form the baseline dictionary. After each
-round the converter drops multi-row sequences whose stream savings over
-individual rows fail to cover their dictionary cost. Single rows also
-provide a fallback if mining runs out of memory.
+code bytes, row offsets must fit in one byte, and inlineable rows with span
+`>= 64` bytes are kept out of multi-row sequences so common function bodies
+stay inline (`CUW_CDE_F_INLINE`). Two rounds of integer dynamic programming
+minimize the estimated stream cost plus each sequence's share of its CDE and
+FRE bytes. The first round uses occurrence counts; the second uses the counts
+and frequency ranks of the selected sequences. Both rounds price each span at
+3, 4, 5, 6 or 8 nibbles using its current rank and length. Single rows form
+the baseline dictionary. After each round the converter drops multi-row
+sequences whose stream savings over individual rows fail to cover their
+dictionary cost. Single rows also provide a fallback if mining runs out of
+memory.
 
-The converter splits every chunk at page boundaries, preserving all gaps
-and stops. A split inside a rule repeats that rule at offset zero on the
-next page. A rule starting exactly at the boundary takes effect immediately.
-The converter rebases subsequent rows to the new chunk start, deduplicates
-the resulting descriptors, then assigns indices in descending reference
-count order. Ties keep first encounter order. The first 16, 256 and 4096
-descriptors fit the 4-, 8- and 12-bit index fields, respectively.
+The converter preserves explicit unsupported intra-function intervals as
+`CUW_CDE_NONE`, absorbs `<= 15`-byte inter-function alignment padding before
+16-byte-aligned functions (coalescing adjacent identical inline CDEs across
+the gap and keeping multi-FRE CDEs within one block), splits every chunk at
+block boundaries, recounts emitted descriptor references, and assigns indices
+in descending reference count order. Ties keep first encounter order. The
+first 16, 256 and 4096 descriptors fit the 4-, 8- and 12-bit index fields,
+respectively.
 
 #### Chunk encoding
 
-Page `p` occupies bytes `[page_dir[p], page_dir[p + 1])` of the stream.
+Block `b` occupies bytes `[block_dir[b], block_dir[b + 1])` of the stream.
 Read the low nibble of each byte first, then the high nibble. Within an
 entry, concatenate the nibbles in read order, most significant first.
 The table below lists fields from most to least significant. The converter
@@ -151,56 +160,60 @@ uses the first matching entry type. Lengths are in code bytes.
 | `0x8–0xB` | 20 | `10` (2 bits), length minus one (10 bits), index (8 bits) | 1–1024 | 0–255 |
 | `0xD` | 24 | `D`, length minus one (8 bits), index (12 bits) | 1–256 | 0–4095 |
 | `0xE` | 32 | `E`, length minus one (12 bits), index (16 bits) | 1–4096 | Any, including STOP and NONE |
-| `0xF` | 4 | End-of-page pad, only in the last high nibble after an odd nibble count | — | — |
+| `0xF` | 4 | End-of-block pad, only in the last high nibble after an odd nibble count | — | — |
 
 For example, a 16-byte gap followed by a 64-byte chunk at index zero
 uses nibbles `C F 3 F 0` and a final pad `F`, stored as `FC F3 F0`.
-A single full page at index zero uses the escape `FE FF 00 00`.
+A single full 4 KiB block at index zero uses the escape `FE FF 00 00`.
 
 #### Chunk descriptor entries
 
 Both layouts of `struct cuw_cde` have 4-byte alignment and store `flags`
-at byte 7. Bit 7 of that byte selects the layout.
+at byte 7. Bit 7 (`CUW_CDE_F_INLINE`) selects the layout. The same 8-byte
+descriptor is shared by static `CUW4` tables and JIT method metadata.
 
 | `CUW_CDE_F_INLINE` | Fields in byte order | Rule coverage |
 | --- | --- | --- |
-| Clear | `u32 fre_off`, `u16 nr_fres`, `u8 fre_type`, `u8 flags` | One or more rows starting at byte `fre_off` of `fre_data` |
-| Set | `s16 cfa`, `s16 fp`, `s8 ra`, `u8 rule_bits`, `u8 reserved`, `u8 flags` | One rule from offset zero through the end of the chunk |
+| Clear | `u32 fre_off`, `u16 nr_fres`, `u8 fre_type`, `u8 flags` | One or more rows starting at byte `fre_off` of `fre_data` (or immediately after `cuw_jit_method_meta` with `fre_off == 0`) |
+| Set | `s16 cfa`, `s16 fp`, `s8 ra`, `u8 rule_bits`, `u8 reserved`, `u8 flags` | One rule from offset zero through the end of the chunk/method |
 
-The converter inlines a single row when the CFA and any saved FP offset
-fit signed 16 bits and the RA offset fits signed 8 bits. Inline offsets
-are unscaled byte counts. The converter uses the usual FRE rule bits,
-sets the width bits to zero, stores the default RA as `-8` and clears
-unused FP and reserved bytes. It deduplicates the complete 8-byte value.
-Inline rules consume no FRE bytes, so `fre_data_size` may be zero.
-Multi-row chunks and single rows outside those ranges use the first layout.
+The converter inlines a single row when the CFA and any saved FP offset fit
+signed 16-bit byte counts and the RA offset is 8-byte aligned in
+`[-1024, +1016]` (stored as `s8` scaled by 8, so `-8` is stored as `-1`).
+The converter uses the usual FRE rule bits, sets the width bits to zero, and
+clears unused FP and reserved bytes. Inline rules consume no FRE bytes, so
+`fre_data_size` may be zero. Multi-row chunks and single rows outside those
+ranges use the out-of-line layout.
 
 #### Lookup
 
 For `off < code_end`, the kernel reads both directory offsets for
-`p = off >> 12` in one 8-byte copy and checks `lo <= hi <= chunk_stream_size`.
-It scans from `cur = 0`, refilling a 256-byte buffer within that span.
-Each entry covers `[cur, cur + length)`. When this interval contains
-`off & 4095`, the chunk base is `(p << 12) + cur`. Otherwise the scan
-advances by the length. It can consume at most 4096 entries. A read fault,
-truncated entry, overlong chunk or pad before the target yields a miss.
+`blk = off >> block_shift` in one 8-byte load and checks
+`span0 < span1 <= chunk_stream_size`. On the fast path it batches the
+`block_dir` load, direct user-memory nibble scan (stopping as soon as
+`cur + len > target`), CDE load, and 32-byte FRE prefetch under a single
+`pagefault_disable()` + `user_read_access_begin()` window, falling back to
+a sleepable page-clamped copy path on any fault. Both paths cap the scan at
+`CUW_MAX_BLOCK_CHUNKS` (`512`) entries and cap `cuw_fres()` at `CUW_MAX_FRES`
+(`512`) rows. A read fault, truncated entry, overlong chunk or pad before
+the target yields an uncached miss.
 
 - `CUW_CDE_STOP` (`0xFFFE`) represents an undefined return address, including
   `DW_CFA_undefined(RA)`. The walk ends at that frame even with FP fallback enabled.
 - `CUW_CDE_NONE` (`0xFFFF`) represents a gap or unsupported rule and allows FP fallback.
 - Indices below `nr_cdes` (at most 65,534 descriptors) select a CDE.
-  The kernel reads it once. Inline lookup rejects an invalid CFA register,
-  bit 7 of `rule_bits` or a nonzero reserved byte. Otherwise it returns the
-  rule immediately, avoiding a user-memory read and the FRE scan.
+  Inline lookup validates `rule_bits` and `reserved == 0` and returns the
+  rule immediately, avoiding `fre_data` and `cuw_fres()`.
 - For out-of-line rules, each FRE starts with a chunk-relative address
-  occupying 1, 2 or 4 bytes according to `fre_type`. The rule
-  byte selects SP or FP, optional RA and FP fields, a register RA, and signed
-  offsets in 1 or 2 bytes scaled by eight or 4 unscaled bytes.
+  occupying 1, 2 or 4 bytes according to `fre_type`. The rule byte selects
+  SP or FP, optional RA and FP fields, a register RA, and signed offsets in
+  1 or 2 bytes scaled by eight or 4 unscaled bytes.
 
-The two-way rule cache has 4096 sets and stores decoded rules, stops and
-known gaps. Malformed entries produce uncached misses.
-The agent stores converted tables under `/tmp/cuw-cache/v6-*.cuw4` and
-registers `code_end` as the code size. Earlier cache entries are ignored.
+The lock-free per-CPU two-way rule cache has 4096 sets (`256 KiB`/CPU) keyed
+by `(mm_id, gen, ip)` and stores decoded rules, stops and known gaps.
+Malformed entries produce uncached misses. The agent stores converted tables
+under `/tmp/cuw-cache/v11-*.cuw4` and registers `code_end` as the code size.
+Earlier cache entries are ignored.
 
 ### 3.2 `CUW_JIT_NIBBLEMAP` (Non-Binary-Search, Zero GC Barrier)
 - Code heap `[code_base, code_base + code_size)` partitioned into buckets of `1 << bucket_shift`
@@ -223,13 +236,15 @@ registers `code_end` as the code size. Earlier cache entries are ignored.
   containing that start nibble and rejects an empty nibble or an offset
   outside the bucket. It never reads intervening words or follows another head.
 - `meta_index[start_bucket]` (`u32` array in native `mmap` memory, indexed directly by `start_bucket`):
-  - If bit 31 (`CUW_JIT_META_INLINE_BIT`) is set: inline 31-bit packed frame rule
-    (encodes `use_fp`, `has_fp`, `cfa_off_words`, `fp_off_words`, `prolog_len`).
-    The rule covers only its own bucket.
-  - If bit 31 is 0: byte offset into `meta_arena` containing `struct cuw_jit_method_meta`
-    followed by compact FREs relative to `method_start_pc`. The kernel checks
-    `ip - method_start_pc < code_size` to reject gaps, including those in a
-    method's final word. Metadata and FRE reads follow the start lookup.
+  - Zero means no method is registered at this bucket.
+  - Nonzero is a byte offset into `meta_arena` pointing to
+    `struct cuw_jit_method_meta { u32 code_size; u32 reserved; struct cuw_cde cde; }`.
+    The kernel checks `reserved == 0` and `ip - method_start_pc < code_size` to
+    reject gaps, including those in a method's final word.
+  - If `meta.cde.flags & CUW_CDE_F_INLINE`, the single rule is decoded directly
+    via `cuw_decode_cde_inline()` with no trailing FRE bytes. Otherwise
+    `meta.cde.fre_off` must be 0 and `meta.cde.nr_fres` (at most `CUW_MAX_FRES`)
+    compact FREs immediately follow `meta` relative to `method_start_pc`.
 - The first eight bytes of `meta_arena` hold the region generation. A writer
   sets `CUW_JIT_UPDATING` during replacement and releases the next generation
   after publishing the arena data, index, start nibble and heads in order.
