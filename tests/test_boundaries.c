@@ -75,7 +75,8 @@ static int boundaries(void)
 		uint8_t data[12 + 48 * 3];
 	} table = {
 		.h = { .magic = CUW_TABLE_MAGIC, .version = CUW_TABLE_VERSION,
-		       .arch = CUW_ARCH_X86_64, .total_size = sizeof(table),
+		       .arch = CUW_ARCH_X86_64, .block_shift = CUW_PAGE_SHIFT,
+		       .total_size = sizeof(table),
 		       .code_end = CUW_PAGE_SIZE + 96, .nr_pages = 2,
 		       .page_dir_off = offsetof(struct fixture, dir),
 		       .chunk_stream_size = sizeof(table.stream),
@@ -236,7 +237,8 @@ static int table_tiers(int buffered)
 		struct cuw_cde cdes[LAST + 1];
 	} table = {
 		.h = { .magic = CUW_TABLE_MAGIC, .version = CUW_TABLE_VERSION,
-		       .arch = CUW_ARCH_X86_64, .total_size = sizeof(table),
+		       .arch = CUW_ARCH_X86_64, .block_shift = CUW_PAGE_SHIFT,
+		       .total_size = sizeof(table),
 		       .code_end = pc - BASE + 2450, .nr_pages = 1,
 		       .page_dir_off = offsetof(struct fixture, dir),
 		       .chunk_stream_size = stream_size,
@@ -269,6 +271,11 @@ static int table_tiers(int buffered)
 	table.h.version = 3;
 	CHECK(ioctl(fd, CUW_IOC_REG_TABLE, &t) < 0 && errno == EINVAL);
 	table.h.version = CUW_TABLE_VERSION;
+	table.h.block_shift = CUW_BLOCK_SHIFT_MIN - 1;
+	CHECK(ioctl(fd, CUW_IOC_REG_TABLE, &t) < 0 && errno == EINVAL);
+	table.h.block_shift = CUW_BLOCK_SHIFT_MAX + 1;
+	CHECK(ioctl(fd, CUW_IOC_REG_TABLE, &t) < 0 && errno == EINVAL);
+	table.h.block_shift = CUW_PAGE_SHIFT;
 	CHECK(!ioctl(fd, CUW_IOC_REG_TABLE, &t));
 	for (unsigned int i = 0; i < ARRAY_SIZE(cuts); i++) {
 		struct cuw_table_hdr saved_hdr = table.h;

@@ -60,6 +60,7 @@ struct builder {
 	uint8_t *data;
 	uint32_t count, capacity;
 	uint32_t unique, slots, used, bytes, buckets;
+	uint8_t block_shift;
 };
 
 int cuw_function(struct builder *b, struct cuw_row *r, unsigned int n,

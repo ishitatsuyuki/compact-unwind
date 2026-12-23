@@ -428,8 +428,10 @@ static bool cuw_user_span(u64 addr, u64 size)
 static int cuw_validate_hdr(const struct cuw_table_hdr *h, u32 size)
 {
 	if (h->magic != CUW_TABLE_MAGIC || h->version != CUW_TABLE_VERSION ||
-	    h->arch != CUW_NATIVE_ARCH || h->total_size != size ||
-	    !h->code_end || h->nr_pages != ((h->code_end - 1) >> CUW_PAGE_SHIFT) + 1 ||
+	    h->arch != CUW_NATIVE_ARCH ||
+	    h->block_shift < CUW_BLOCK_SHIFT_MIN || h->block_shift > CUW_BLOCK_SHIFT_MAX ||
+	    h->total_size != size || !h->code_end ||
+	    h->nr_pages != ((h->code_end - 1) >> h->block_shift) + 1 ||
 	    h->chunk_stream_size >= CUW_PAGE_UNIFORM || h->nr_cdes > CUW_CDE_STOP ||
 	    h->page_dir_off < sizeof(*h) || !IS_ALIGNED(h->page_dir_off, sizeof(u32)) ||
 	    h->page_dir_off + (u64)h->nr_pages * sizeof(u32) > h->chunk_stream_off ||

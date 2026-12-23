@@ -249,9 +249,10 @@ static int encode_chunk(struct builder *b, struct cuw_row *r, uint32_t n,
 	return add_span(b, r->pc, end, idx - 1);
 }
 
-static uint32_t page_limit(uint32_t start, uint32_t end)
+static uint32_t block_limit(uint32_t start, uint32_t end, uint8_t shift)
 {
-	uint32_t left = CUW_PAGE_SIZE - (start & (CUW_PAGE_SIZE - 1));
+	uint32_t bsz = 1U << shift;
+	uint32_t left = bsz - (start & (bsz - 1));
 
 	return end - start > left ? start + left : end;
 }
@@ -263,7 +264,7 @@ static int chunk(struct builder *b, struct cuw_row *r, uint32_t n,
 		 uint32_t end, uint8_t flags)
 {
 	while (n) {
-		uint32_t limit = page_limit(r->pc, end);
+		uint32_t limit = block_limit(r->pc, end, b->block_shift);
 		uint32_t take = 1;
 
 		while (take < n && r[take].pc < limit)
@@ -331,7 +332,7 @@ int cuw_function(struct builder *b, struct cuw_row *r, unsigned int n,
 		if (start != b->nr_rows && add_run(b, start, r[i].pc, flags))
 			return -1;
 		start = b->nr_rows;
-		if (r[i].reg == CUW_ROW_STOP && chunk(b, &r[i], 1, next, flags))
+		if (r[i].reg == CUW_ROW_STOP && add_span(b, r[i].pc, next, CUW_CDE_STOP))
 			return -1;
 	}
 	return start == b->nr_rows ? 0 : add_run(b, start, end, flags);
@@ -638,6 +639,7 @@ static int emit_runs(struct builder *b)
 struct writer {
 	uint8_t *base, *p;
 	uint32_t *dir, entries;
+	uint8_t shift;
 	int high;
 };
 
@@ -656,15 +658,15 @@ static void nibbles(struct writer *w, uint32_t value, unsigned int count)
 
 static void emit(struct writer *w, uint32_t start, uint32_t end, uint16_t idx)
 {
-	uint32_t len = end - start, v = len - 1;
+	uint32_t bsz = 1U << w->shift, len = end - start, v = len - 1;
 
 	w->entries++;
-	if (!(start & (CUW_PAGE_SIZE - 1))) {
-		if (len == CUW_PAGE_SIZE) {
-			w->dir[start >> CUW_PAGE_SHIFT] = CUW_PAGE_UNIFORM | idx;
+	if (!(start & (bsz - 1))) {
+		if (len == bsz) {
+			w->dir[start >> w->shift] = CUW_PAGE_UNIFORM | idx;
 			return;
 		}
-		w->dir[start >> CUW_PAGE_SHIFT] = w->p - w->base;
+		w->dir[start >> w->shift] = w->p - w->base;
 	}
 	if (idx == CUW_CDE_NONE && len <= 16) {
 		nibbles(w, 0xc0 | v, 2);
@@ -686,8 +688,32 @@ static void emit(struct writer *w, uint32_t start, uint32_t end, uint16_t idx)
 			nibbles(w, 0xe0000000U | (v << 16) | idx, 8);
 		}
 	}
-	if (w->high && !(end & (CUW_PAGE_SIZE - 1)))
+	if (w->high && !(end & (bsz - 1)))
 		nibbles(w, 0xf, 1);
+}
+
+static uint8_t choose_block_shift(const struct builder *b)
+{
+	uint32_t max_end = 0, i;
+	uint64_t stream_est = (uint64_t)b->nr_rows * 3 / 2;
+	uint8_t shift = CUW_BLOCK_SHIFT_MAX;
+
+	for (i = 0; i < b->nr_runs; i++)
+		if (b->runs[i].end > max_end)
+			max_end = b->runs[i].end;
+	for (i = 0; i < b->count; i++)
+		if (b->spans[i].end > max_end)
+			max_end = b->spans[i].end;
+	if (!max_end)
+		return shift;
+	while (shift > 10) {
+		uint64_t next_dir = ((((uint64_t)max_end - 1) >> (shift - 1)) + 1) * 4;
+
+		if (next_dir > stream_est / 3)
+			break;
+		shift--;
+	}
+	return shift;
 }
 
 int cuw_finish(struct builder *b)
@@ -701,6 +727,8 @@ int cuw_finish(struct builder *b)
 	uint32_t pages, *dir, refs = 0;
 	uint64_t size;
 
+	if (!b->block_shift)
+		b->block_shift = choose_block_shift(b);
 	if (b->nr_runs && emit_runs(b))
 		return -1;
 	s = b->spans;
@@ -718,20 +746,22 @@ int cuw_finish(struct builder *b)
 	for (i = 1; i < b->count; i++)
 		if (s[i].start < s[i - 1].end)
 			return -1;
-	pages = ((s[b->count - 1].end - 1) >> CUW_PAGE_SHIFT) + 1;
-	/* Each entry takes at most four bytes, including any page pad.
-	 * Allow one gap per span and one extra gap per page boundary.
+	pages = ((s[b->count - 1].end - 1) >> b->block_shift) + 1;
+	/* Each entry takes at most four bytes, including any block pad.
+	 * Allow one gap per span and one extra split per block boundary.
 	 */
-	size = sizeof(*h) + pages * sizeof(*dir) +
-	       (2ULL * b->count + pages - 1) * 4 + b->unique * sizeof(*d) + b->used;
+	size = sizeof(*h) + (uint64_t)pages * sizeof(*dir) +
+	       (2ULL * b->count + 2ULL * pages) * 4 + b->unique * sizeof(*d) + b->used;
 	if (size > UINT32_MAX)
 		return -1;
-	/* The collected rows are dead once all page spans are encoded. */
+	/* The collected rows are dead once all block spans are encoded. */
 	h = size <= b->row_cap * sizeof(*b->rows) ? (void *)b->rows : alloc(b, size);
 	if (!h)
 		return -1;
 	dir = (void *)(h + 1);
-	w = (struct writer){ .base = (void *)(dir + pages), .dir = dir };
+	w = (struct writer){
+		.base = (void *)(dir + pages), .dir = dir, .shift = b->block_shift
+	};
 	w.p = w.base;
 	if (rank_cdes(b))
 		return -1;
@@ -739,7 +769,7 @@ int cuw_finish(struct builder *b)
 		uint16_t idx = s[i].idx;
 
 		while (end < s[i].start) {
-			uint32_t limit = page_limit(end, s[i].start);
+			uint32_t limit = block_limit(end, s[i].start, b->block_shift);
 
 			emit(&w, end, limit, CUW_CDE_NONE);
 			end = limit;
@@ -748,8 +778,12 @@ int cuw_finish(struct builder *b)
 			idx = b->dict[idx].rank;
 			refs++;
 		}
-		emit(&w, end, s[i].end, idx);
-		end = s[i].end;
+		while (end < s[i].end) {
+			uint32_t limit = block_limit(end, s[i].end, b->block_shift);
+
+			emit(&w, end, limit, idx);
+			end = limit;
+		}
 	}
 	if (w.high)
 		nibbles(&w, 0xf, 1);
@@ -762,7 +796,8 @@ int cuw_finish(struct builder *b)
 	copy_bytes(d + b->unique, b->data, b->used);
 	*h = (struct cuw_table_hdr){
 		.magic = CUW_TABLE_MAGIC, .version = CUW_TABLE_VERSION,
-		.arch = CUW_ARCH_X86_64, .chunk_stream_size = stream_size,
+		.arch = CUW_ARCH_X86_64, .block_shift = b->block_shift,
+		.chunk_stream_size = stream_size,
 		.code_end = end, .nr_pages = pages, .page_dir_off = sizeof(*h),
 		.chunk_stream_off = w.base - (uint8_t *)h, .nr_cdes = b->unique,
 		.cdes_off = (uint8_t *)d - (uint8_t *)h,

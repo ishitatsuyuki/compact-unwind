@@ -28,7 +28,9 @@ typedef int64_t  __s64;
 #define CUW_DEVICE_PATH         "/dev/compact_unwind"
 
 #define CUW_TABLE_MAGIC         0x34575543U /* "CUW4" */
-#define CUW_TABLE_VERSION       5U
+#define CUW_TABLE_VERSION       6U
+#define CUW_BLOCK_SHIFT_MIN     8U  /* 256 B */
+#define CUW_BLOCK_SHIFT_MAX     12U /* 4096 B */
 #define CUW_PAGE_SHIFT          12U
 #define CUW_PAGE_SIZE           (1U << CUW_PAGE_SHIFT) /* 4096 */
 
@@ -125,7 +127,8 @@ static inline __u8 cuw_make_rule(__u8 cfa_reg, __u8 has_ra, __u8 has_fp,
 struct cuw_table_hdr {
 	__u32 magic;
 	__u16 version;
-	__u16 arch;
+	__u8  arch;
+	__u8  block_shift; /* log2 upper-directory stride (CUW_BLOCK_SHIFT_MIN..MAX) */
 	__u32 code_end; /* exclusive end offset relative to code_base */
 	__u32 total_size;
 	__u32 chunk_stream_size;
@@ -134,7 +137,7 @@ struct cuw_table_hdr {
 	__u32 cdes_off;
 	__u32 fre_data_size;
 	__u32 fre_data_off;
-	__u32 nr_pages; /* ((code_end - 1) >> CUW_PAGE_SHIFT) + 1 */
+	__u32 nr_pages; /* ((code_end - 1) >> block_shift) + 1 */
 	__u32 page_dir_off; /* byte offset of page_dir */
 };
 

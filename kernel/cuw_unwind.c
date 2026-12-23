@@ -266,8 +266,9 @@ static enum cuw_rule_result cuw_table_rule_fast(const struct cuw_region *r, u64 
 	const struct cuw_table_hdr *h = &r->hdr;
 	const u8 __user *base = u64_to_user_ptr(r->user_addr);
 	u64 off = ip - r->start, chunk_start, cde_raw;
-	u32 page = off >> CUW_PAGE_SHIFT, dir_entry;
-	u32 target = off & (CUW_PAGE_SIZE - 1);
+	u32 shift = h->block_shift, block_size = 1U << shift;
+	u32 page = off >> shift, dir_entry;
+	u32 target = off & (block_size - 1);
 	struct cuw_stream stream;
 	struct cuw_cde c;
 	u32 cur = 0, len = 0, limit, fre_n = 0;
@@ -287,14 +288,14 @@ static enum cuw_rule_result cuw_table_rule_fast(const struct cuw_region *r, u64 
 	} else {
 		if (dir_entry >= h->chunk_stream_size)
 			goto miss;
-		limit = min(CUW_PAGE_SIZE, h->code_end - (page << CUW_PAGE_SHIFT));
+		limit = min(block_size, h->code_end - (page << shift));
 		ok = cuw_scan_page_user(base + h->chunk_stream_off + dir_entry,
 					h->chunk_stream_size - dir_entry,
 					limit, target, &cur, &len, &idx, faulted);
 		if (!ok)
 			goto miss;
 	}
-	chunk_start = ((u64)page << CUW_PAGE_SHIFT) + cur;
+	chunk_start = ((u64)page << shift) + cur;
 	if (idx == CUW_CDE_STOP) {
 		user_read_access_end();
 		pagefault_enable();
@@ -363,8 +364,9 @@ static enum cuw_rule_result cuw_table_rule(const struct cuw_region *r, u64 ip,
 {
 	const struct cuw_table_hdr *h = &r->hdr;
 	u64 off = ip - r->start, chunk_start, cde_raw;
-	u32 page = off >> CUW_PAGE_SHIFT, dir_entry;
-	u32 target = off & (CUW_PAGE_SIZE - 1);
+	u32 shift = h->block_shift, block_size = 1U << shift;
+	u32 page = off >> shift, dir_entry;
+	u32 target = off & (block_size - 1);
 	struct cuw_page_stream chunks;
 	struct cuw_stream stream;
 	struct cuw_cde c;
@@ -387,7 +389,7 @@ static enum cuw_rule_result cuw_table_rule(const struct cuw_region *r, u64 ip,
 	} else {
 		if (dir_entry >= h->chunk_stream_size)
 			return CUW_RULE_MISS;
-		limit = min(CUW_PAGE_SIZE, h->code_end - (page << CUW_PAGE_SHIFT));
+		limit = min(block_size, h->code_end - (page << shift));
 		chunks.user = u64_to_user_ptr(r->user_addr + h->chunk_stream_off + dir_entry);
 		chunks.left = h->chunk_stream_size - dir_entry;
 		chunks.pos = 0;
@@ -402,7 +404,7 @@ static enum cuw_rule_result cuw_table_rule(const struct cuw_region *r, u64 ip,
 		if (cur >= limit)
 			return CUW_RULE_MISS;
 	}
-	chunk_start = ((u64)page << CUW_PAGE_SHIFT) + cur;
+	chunk_start = ((u64)page << shift) + cur;
 	if (idx == CUW_CDE_STOP)
 		return CUW_RULE_STOP;
 	if (idx == CUW_CDE_NONE)

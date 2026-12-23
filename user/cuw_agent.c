@@ -371,7 +371,7 @@ static void make_cache_path(char *out, size_t cap, int pe, const struct elf_imag
 	uint64_t hash = 14695981039346656037ULL;
 	int bid_len;
 
-	pos = append_str(out, cap, pos, "/tmp/cuw-cache/v7-");
+	pos = append_str(out, cap, pos, "/tmp/cuw-cache/v8-");
 	if (!pe && elf) {
 		bid_len = elf_build_id(elf, bid, sizeof(bid));
 		if (bid_len > 0) {
@@ -452,9 +452,11 @@ static int register_table(struct module *m, uint8_t *data, size_t len, const cha
 	};
 
 	if (len < sizeof(*h) || h->magic != CUW_TABLE_MAGIC || h->version != CUW_TABLE_VERSION ||
-	    h->arch != CUW_ARCH_X86_64 || h->total_size != len || !h->code_end ||
-	    h->nr_pages != ((h->code_end - 1) >> CUW_PAGE_SHIFT) + 1 ||
-	    !h->chunk_stream_size || h->nr_cdes > CUW_CDE_STOP)
+	    h->arch != CUW_ARCH_X86_64 ||
+	    h->block_shift < CUW_BLOCK_SHIFT_MIN || h->block_shift > CUW_BLOCK_SHIFT_MAX ||
+	    h->total_size != len || !h->code_end ||
+	    h->nr_pages != ((h->code_end - 1) >> h->block_shift) + 1 ||
+	    h->chunk_stream_size >= CUW_PAGE_UNIFORM || h->nr_cdes > CUW_CDE_STOP)
 		return -1;
 	req.code_size = h->code_end;
 	if (request(device, CUW_IOC_REG_TABLE, &req) < 0)
