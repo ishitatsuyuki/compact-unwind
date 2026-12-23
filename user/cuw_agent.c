@@ -371,7 +371,7 @@ static void make_cache_path(char *out, size_t cap, int pe, const struct elf_imag
 	uint64_t hash = 14695981039346656037ULL;
 	int bid_len;
 
-	pos = append_str(out, cap, pos, "/tmp/cuw-cache/v8-");
+	pos = append_str(out, cap, pos, "/tmp/cuw-cache/v9-");
 	if (!pe && elf) {
 		bid_len = elf_build_id(elf, bid, sizeof(bid));
 		if (bid_len > 0) {

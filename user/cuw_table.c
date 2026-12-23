@@ -746,6 +746,38 @@ int cuw_finish(struct builder *b)
 	for (i = 1; i < b->count; i++)
 		if (s[i].start < s[i - 1].end)
 			return -1;
+	/* Absorb <= 15 B alignment padding before 16-byte aligned functions,
+	 * coalescing adjacent identical inline rules across the gap.
+	 */
+	{
+		uint32_t out_n = 0;
+
+		for (i = 0; i < b->count; i++) {
+			struct span cur = s[i];
+
+			if (out_n) {
+				struct span *prev = &s[out_n - 1];
+				uint32_t gap = cur.start - prev->end;
+
+				if (gap && gap <= 15 && !(cur.start & 15) &&
+				    prev->idx != CUW_CDE_STOP && cur.idx != CUW_CDE_STOP) {
+					int prev_inl = b->dict[prev->idx].cde.flags &
+						       CUW_CDE_F_INLINE;
+
+					if (prev->idx == cur.idx && prev_inl) {
+						prev->end = cur.end;
+						continue;
+					}
+					if (prev_inl ||
+					    ((prev->start >> b->block_shift) ==
+					     ((cur.start - 1) >> b->block_shift)))
+						prev->end = cur.start;
+				}
+			}
+			s[out_n++] = cur;
+		}
+		b->count = out_n;
+	}
 	pages = ((s[b->count - 1].end - 1) >> b->block_shift) + 1;
 	/* Each entry takes at most four bytes, including any block pad.
 	 * Allow one gap per span and one extra split per block boundary.
