@@ -15,7 +15,7 @@
 struct cuw_mm {
 	struct mmu_notifier notifier;
 	struct rw_semaphore lock;
-	struct rb_root ranges[CUW_NR_KINDS];
+	struct maple_tree ranges[CUW_NR_KINDS];
 	struct xarray ids;
 	u64 gen;
 	u64 table_gen;
@@ -76,14 +76,19 @@ void cuw_walk_refresh(struct cuw_mm *state, struct cuw_walk *walk)
 
 static void cuw_update_bounds(struct cuw_mm *state, enum cuw_kind kind)
 {
-	struct rb_node *first = rb_first(&state->ranges[kind]);
-	struct rb_node *last = rb_last(&state->ranges[kind]);
+	MA_STATE(mas, &state->ranges[kind], 0, ULONG_MAX);
+	struct cuw_region *first, *last;
 	u64 lo = U64_MAX, hi = 0;
 
+	rcu_read_lock();
+	first = mas_find(&mas, ULONG_MAX);
+	mas_set(&mas, ULONG_MAX);
+	last = mas_find_rev(&mas, 0);
 	if (first && last) {
-		lo = rb_entry(first, struct cuw_region, node)->start;
-		hi = rb_entry(last, struct cuw_region, node)->end;
+		lo = first->start;
+		hi = last->end;
 	}
+	rcu_read_unlock();
 	if (kind == CUW_SWITCH) {
 		state->switch_min = lo;
 		state->switch_max = hi;
@@ -116,34 +121,17 @@ struct cuw_region *cuw_next_entry_interp(struct cuw_mm *state, unsigned long *in
 	return r;
 }
 
-static struct cuw_region *cuw_find_locked(struct cuw_mm *state, enum cuw_kind kind, u64 ip)
-{
-	struct rb_node *node = state->ranges[kind].rb_node;
-
-	while (node) {
-		struct cuw_region *r = rb_entry(node, struct cuw_region, node);
-
-		if (ip < r->start)
-			node = node->rb_left;
-		else if (ip >= r->end)
-			node = node->rb_right;
-		else
-			return r;
-	}
-	return NULL;
-}
-
 struct cuw_region *cuw_lookup(struct cuw_mm *state, enum cuw_kind kind, u64 ip)
 {
 	struct cuw_region *region;
 
 	if (!READ_ONCE(state->kind_count[kind]))
 		return NULL;
-	down_read(&state->lock);
-	region = cuw_find_locked(state, kind, ip);
-	if (region)
-		refcount_inc(&region->refs);
-	up_read(&state->lock);
+	rcu_read_lock();
+	region = mtree_load(&state->ranges[kind], ip);
+	if (region && !refcount_inc_not_zero(&region->refs))
+		region = NULL;
+	rcu_read_unlock();
 	return region;
 }
 
@@ -192,13 +180,20 @@ struct cuw_region *cuw_lookup_native(struct cuw_mm *state, u64 ip,
 	return r;
 }
 
+static void cuw_region_free_rcu(struct rcu_head *rcu)
+{
+	struct cuw_region *r = container_of(rcu, struct cuw_region, rcu);
+
+	if (r->kind == CUW_INTERP || r->kind == CUW_SWITCH)
+		kfree(r->interp);
+	kfree(r);
+}
+
 void cuw_region_put(struct cuw_region *r)
 {
 	if (!refcount_dec_and_test(&r->refs))
 		return;
-	if (r->kind == CUW_INTERP || r->kind == CUW_SWITCH)
-		kfree(r->interp);
-	kfree(r);
+	call_rcu(&r->rcu, cuw_region_free_rcu);
 }
 
 static bool cuw_is_entry_interp(const struct cuw_region *r)
@@ -208,19 +203,13 @@ static bool cuw_is_entry_interp(const struct cuw_region *r)
 
 static bool cuw_overlaps_locked(struct cuw_mm *state, enum cuw_kind kind, u64 start, u64 end)
 {
-	struct rb_node *node = state->ranges[kind].rb_node;
+	MA_STATE(mas, &state->ranges[kind], start, end - 1);
+	bool found;
 
-	while (node) {
-		struct cuw_region *r = rb_entry(node, struct cuw_region, node);
-
-		if (end <= r->start)
-			node = node->rb_left;
-		else if (start >= r->end)
-			node = node->rb_right;
-		else
-			return true;
-	}
-	return false;
+	rcu_read_lock();
+	found = mas_find(&mas, end - 1) != NULL;
+	rcu_read_unlock();
+	return found;
 }
 
 /* Each slot belongs to one registration. Excess regions decode uncached. */
@@ -252,24 +241,10 @@ static void cuw_changed(struct cuw_mm *state, const struct cuw_region *r)
 
 static int cuw_insert(struct cuw_mm *state, struct cuw_region *r)
 {
-	struct rb_root *root = &state->ranges[r->kind];
-	struct rb_node **link = &root->rb_node, *parent = NULL;
 	bool entry = cuw_is_entry_interp(r);
 	int ret;
 
 	guard(rwsem_write)(&state->lock);
-	while (!entry && *link) {
-		struct cuw_region *other = rb_entry(*link, struct cuw_region, node);
-
-		parent = *link;
-		if (r->end <= other->start)
-			link = &parent->rb_left;
-		else if (r->start >= other->end)
-			link = &parent->rb_right;
-		else
-			return -EEXIST;
-	}
-
 	ret = xa_alloc_cyclic(&state->ids, &r->id, r, XA_LIMIT(1, U32_MAX),
 			      &state->next_id, GFP_KERNEL_ACCOUNT);
 	if (ret)
@@ -278,8 +253,13 @@ static int cuw_insert(struct cuw_mm *state, struct cuw_region *r)
 	if (entry) {
 		xa_set_mark(&state->ids, r->id, CUW_ENTRY_MARK);
 	} else {
-		rb_link_node(&r->node, parent, link);
-		rb_insert_color(&r->node, root);
+		ret = mtree_insert_range(&state->ranges[r->kind], r->start,
+					 r->end - 1, r, GFP_KERNEL_ACCOUNT);
+		if (ret) {
+			xa_erase(&state->ids, r->id);
+			refcount_dec(&r->refs);
+			return ret;
+		}
 		if (r->kind == CUW_SWITCH || r->kind == CUW_JIT)
 			cuw_update_bounds(state, r->kind);
 		if (r->kind == CUW_JIT)
@@ -295,7 +275,7 @@ static void cuw_erase(struct cuw_mm *state, struct cuw_region *r)
 {
 	xa_erase(&state->ids, r->id);
 	if (!cuw_is_entry_interp(r)) {
-		rb_erase(&r->node, &state->ranges[r->kind]);
+		mtree_erase(&state->ranges[r->kind], r->start);
 		if (r->kind == CUW_SWITCH || r->kind == CUW_JIT)
 			cuw_update_bounds(state, r->kind);
 	}
@@ -340,6 +320,8 @@ static struct mmu_notifier *cuw_alloc_notifier(struct mm_struct *mm)
 	if (!state)
 		return ERR_PTR(-ENOMEM);
 	init_rwsem(&state->lock);
+	for (int i = 0; i < CUW_NR_KINDS; i++)
+		mt_init_flags(&state->ranges[i], MT_FLAGS_USE_RCU);
 	xa_init_flags(&state->ids, XA_FLAGS_ALLOC1);
 	id = atomic64_inc_return(&cuw_next_mm_id);
 	state->mm_id = id <= U32_MAX ? (u32)id : 0;
@@ -368,6 +350,8 @@ static void cuw_detach(unsigned long key)
 	if (!state)
 		return;
 	cuw_clear(state);
+	for (int i = 0; i < CUW_NR_KINDS; i++)
+		mtree_destroy(&state->ranges[i]);
 	xa_destroy(&state->ids);
 	mmu_notifier_put(&state->notifier);
 }
@@ -416,6 +400,7 @@ void cuw_registry_exit(void)
 		cuw_detach(key);
 	mutex_unlock(&cuw_release_lock);
 	mmu_notifier_synchronize();
+	rcu_barrier();
 	xa_destroy(&cuw_mms);
 }
 

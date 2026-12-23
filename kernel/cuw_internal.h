@@ -3,7 +3,7 @@
 #define CUW_INTERNAL_H
 
 #include <linux/fs.h>
-#include <linux/rbtree.h>
+#include <linux/maple_tree.h>
 #include <linux/refcount.h>
 #include <linux/unwind_user_types.h>
 #include <uapi/compact_unwind.h>
@@ -75,7 +75,7 @@ struct cuw_walk {
 
 /* Immutable after publication. A lookup pins the region across user faults. */
 struct cuw_region {
-	struct rb_node node;
+	struct rcu_head rcu;
 	refcount_t refs;
 	enum cuw_kind kind;
 	u32 id;
