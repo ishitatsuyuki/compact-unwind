@@ -175,7 +175,7 @@ int cuw_publish(struct cuw_region *r, uint64_t start, uint32_t size,
 	int nibble;
 	uint64_t gen;
 
-	if (!size || !count || count > UINT16_MAX || rows->pc)
+	if (!size || !count || count > CUW_MAX_FRES || rows->pc)
 		return -EINVAL;
 	for (i = 0; i < count; i++)
 		if (rows[i].reg > 1 || rows[i].pc >= size ||

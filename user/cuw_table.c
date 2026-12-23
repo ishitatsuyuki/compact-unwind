@@ -332,8 +332,12 @@ int cuw_function(struct builder *b, struct cuw_row *r, unsigned int n,
 		if (start != b->nr_rows && add_run(b, start, r[i].pc, flags))
 			return -1;
 		start = b->nr_rows;
-		if (r[i].reg == CUW_ROW_STOP && add_span(b, r[i].pc, next, CUW_CDE_STOP))
+		if (r[i].reg == CUW_ROW_STOP) {
+			if (add_span(b, r[i].pc, next, CUW_CDE_STOP))
+				return -1;
+		} else if (add_span(b, r[i].pc, next, CUW_CDE_NONE)) {
 			return -1;
+		}
 	}
 	return start == b->nr_rows ? 0 : add_run(b, start, end, flags);
 }
@@ -687,6 +691,35 @@ static void emit(struct writer *w, uint32_t start, uint32_t end, uint16_t idx)
 		nibbles(w, 0xf, 1);
 }
 
+static int block_exceeds_cap(const struct builder *b, uint8_t shift)
+{
+	uint32_t i, cur_blk = UINT32_MAX, cnt = 0;
+
+	/* Runs and spans are emitted in roughly increasing PC order; a conservative
+	 * per-block count of rows + spans guarantees we drop to shift=9 (512 B,
+	 * where >512 positive-length chunks is impossible) whenever dense.
+	 */
+	for (i = 0; i < b->nr_runs; i++) {
+		const struct run *run = &b->runs[i];
+		const struct cuw_row *r = b->rows + run->row_off;
+		uint32_t j;
+
+		for (j = 0; j < run->nr_rows; j++) {
+			uint32_t blk = r[j].pc >> shift;
+
+			if (blk != cur_blk) {
+				cur_blk = blk;
+				cnt = 0;
+			}
+			/* Account for a potential gap before each row. */
+			cnt += 2;
+			if (cnt > CUW_MAX_BLOCK_CHUNKS)
+				return 1;
+		}
+	}
+	return 0;
+}
+
 static uint8_t choose_block_shift(const struct builder *b)
 {
 	uint32_t max_end = 0, i;
@@ -708,6 +741,8 @@ static uint8_t choose_block_shift(const struct builder *b)
 			break;
 		shift--;
 	}
+	while (shift > 9 && block_exceeds_cap(b, shift))
+		shift--;
 	return shift;
 }
 
@@ -755,7 +790,7 @@ int cuw_finish(struct builder *b)
 				uint32_t gap = cur.start - prev->end;
 
 				if (gap && gap <= 15 && !(cur.start & 15) &&
-				    prev->idx != CUW_CDE_STOP && cur.idx != CUW_CDE_STOP) {
+				    prev->idx < CUW_CDE_STOP && cur.idx < CUW_CDE_STOP) {
 					int prev_inl = b->dict[prev->idx].cde.flags &
 						       CUW_CDE_F_INLINE;
 
@@ -772,6 +807,19 @@ int cuw_finish(struct builder *b)
 			s[out_n++] = cur;
 		}
 		b->count = out_n;
+	}
+	/* Recount emitted CDE references after coalescing before final ranking. */
+	for (i = 0; i < b->unique; i++)
+		b->dict[i].refs = 0;
+	for (i = 0; i < b->count; i++) {
+		if (s[i].idx < CUW_CDE_STOP) {
+			uint32_t cur = s[i].start;
+
+			while (cur < s[i].end) {
+				b->dict[s[i].idx].refs++;
+				cur = block_limit(cur, s[i].end, b->block_shift);
+			}
+		}
 	}
 	pages = ((s[b->count - 1].end - 1) >> b->block_shift) + 1;
 	/* Each entry takes at most four bytes, including any block pad.
@@ -801,7 +849,7 @@ int cuw_finish(struct builder *b)
 			emit(&w, end, limit, CUW_CDE_NONE);
 			end = limit;
 		}
-		if (idx != CUW_CDE_STOP) {
+		if (idx < CUW_CDE_STOP) {
 			idx = b->dict[idx].rank;
 			refs++;
 		}

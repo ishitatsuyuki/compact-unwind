@@ -109,9 +109,6 @@ static void cuw_init_rule(struct cuw_rule *rule, u8 bits, u8 flags)
 	};
 }
 
-#define CUW_MAX_BLOCK_CHUNKS 512U
-#define CUW_MAX_FRES 512U
-
 static bool cuw_fres(struct cuw_stream *s, u16 nr, u8 type, u8 flags,
 		     u64 pc, struct cuw_rule *rule)
 {
@@ -154,6 +151,7 @@ static __always_inline int cuw_nibble(struct cuw_page_stream *s)
 	if (unlikely(s->pos == s->nibbles)) {
 		u32 bytes = min_t(u32, s->left, sizeof(s->buf));
 
+		bytes = min_t(u32, bytes, PAGE_SIZE - offset_in_page(s->user));
 		if (!bytes || copy_from_user(s->buf, s->user, bytes))
 			return -1;
 		s->user += bytes;
@@ -273,7 +271,7 @@ static enum cuw_rule_result cuw_table_rule_fast(const struct cuw_region *r, u64 
 	const u8 __user *base = u64_to_user_ptr(r->user_addr);
 	u64 off = ip - r->start, chunk_start, cde_raw;
 	u32 shift = h->block_shift, block_size = 1U << shift;
-	u32 page = off >> shift, dir_entry;
+	u32 page = off >> shift, span0, span1;
 	u32 target = off & (block_size - 1);
 	struct cuw_stream stream;
 	struct cuw_cde c;
@@ -287,14 +285,23 @@ static enum cuw_rule_result cuw_table_rule_fast(const struct cuw_region *r, u64 
 		*faulted = true;
 		return CUW_RULE_MISS;
 	}
-	unsafe_get_user(dir_entry, (const u32 __user *)(base + h->page_dir_off +
-							page * sizeof(u32)), efault);
-	if (dir_entry >= h->chunk_stream_size)
+	if (page + 1 < h->nr_pages) {
+		u64 pair;
+
+		unsafe_get_user(pair, (const u64 __user *)(base + h->page_dir_off +
+							   page * sizeof(u32)), efault);
+		span0 = (u32)pair;
+		span1 = (u32)(pair >> 32);
+	} else {
+		unsafe_get_user(span0, (const u32 __user *)(base + h->page_dir_off +
+							    page * sizeof(u32)), efault);
+		span1 = h->chunk_stream_size;
+	}
+	if (span0 >= span1 || span1 > h->chunk_stream_size)
 		goto miss;
 	limit = min(block_size, h->code_end - (page << shift));
-	ok = cuw_scan_page_user(base + h->chunk_stream_off + dir_entry,
-				h->chunk_stream_size - dir_entry,
-				limit, target, &cur, &len, &idx, faulted);
+	ok = cuw_scan_page_user(base + h->chunk_stream_off + span0,
+				span1 - span0, limit, target, &cur, &len, &idx, faulted);
 	if (!ok)
 		goto miss;
 	chunk_start = ((u64)page << shift) + cur;
@@ -367,7 +374,7 @@ static enum cuw_rule_result cuw_table_rule(const struct cuw_region *r, u64 ip,
 	const struct cuw_table_hdr *h = &r->hdr;
 	u64 off = ip - r->start, chunk_start, cde_raw;
 	u32 shift = h->block_shift, block_size = 1U << shift;
-	u32 page = off >> shift, dir_entry;
+	u32 page = off >> shift, span0, span1;
 	u32 target = off & (block_size - 1);
 	struct cuw_page_stream chunks;
 	struct cuw_stream stream;
@@ -382,15 +389,27 @@ static enum cuw_rule_result cuw_table_rule(const struct cuw_region *r, u64 ip,
 	res = cuw_table_rule_fast(r, ip, rule, &faulted);
 	if (likely(!faulted))
 		return res;
-	if (get_user(dir_entry, (const u32 __user *)(unsigned long)(r->user_addr +
-								    h->page_dir_off +
-								    page * sizeof(u32))))
-		return CUW_RULE_MISS;
-	if (dir_entry >= h->chunk_stream_size)
+	if (page + 1 < h->nr_pages) {
+		u64 pair;
+
+		if (get_user(pair, (const u64 __user *)(unsigned long)(r->user_addr +
+								       h->page_dir_off +
+								       page * sizeof(u32))))
+			return CUW_RULE_MISS;
+		span0 = (u32)pair;
+		span1 = (u32)(pair >> 32);
+	} else {
+		if (get_user(span0, (const u32 __user *)(unsigned long)(r->user_addr +
+									h->page_dir_off +
+									page * sizeof(u32))))
+			return CUW_RULE_MISS;
+		span1 = h->chunk_stream_size;
+	}
+	if (span0 >= span1 || span1 > h->chunk_stream_size)
 		return CUW_RULE_MISS;
 	limit = min(block_size, h->code_end - (page << shift));
-	chunks.user = u64_to_user_ptr(r->user_addr + h->chunk_stream_off + dir_entry);
-	chunks.left = h->chunk_stream_size - dir_entry;
+	chunks.user = u64_to_user_ptr(r->user_addr + h->chunk_stream_off + span0);
+	chunks.left = span1 - span0;
 	chunks.pos = 0;
 	chunks.nibbles = 0;
 	{

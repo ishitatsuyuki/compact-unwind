@@ -31,6 +31,8 @@ typedef int64_t  __s64;
 #define CUW_TABLE_VERSION       7U
 #define CUW_BLOCK_SHIFT_MIN     8U  /* 256 B */
 #define CUW_BLOCK_SHIFT_MAX     12U /* 4096 B */
+#define CUW_MAX_BLOCK_CHUNKS    512U
+#define CUW_MAX_FRES            512U
 #define CUW_PAGE_SHIFT          12U
 #define CUW_PAGE_SIZE           (1U << CUW_PAGE_SHIFT) /* 4096 */
 

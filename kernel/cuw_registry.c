@@ -253,17 +253,19 @@ static int cuw_insert(struct cuw_mm *state, struct cuw_region *r)
 	if (entry) {
 		xa_set_mark(&state->ids, r->id, CUW_ENTRY_MARK);
 	} else {
+		if (r->kind == CUW_JIT)
+			r->jit_slot = cuw_alloc_jit_slot(state, &r->jit);
 		ret = mtree_insert_range(&state->ranges[r->kind], r->start,
 					 r->end - 1, r, GFP_KERNEL_ACCOUNT);
 		if (ret) {
+			if (r->kind == CUW_JIT && r->jit_slot < CUW_MAX_JIT_SLOTS)
+				WRITE_ONCE(state->jit_addrs[r->jit_slot], 0);
 			xa_erase(&state->ids, r->id);
 			refcount_dec(&r->refs);
 			return ret;
 		}
 		if (r->kind == CUW_SWITCH || r->kind == CUW_JIT)
 			cuw_update_bounds(state, r->kind);
-		if (r->kind == CUW_JIT)
-			r->jit_slot = cuw_alloc_jit_slot(state, &r->jit);
 	}
 	WRITE_ONCE(state->kind_count[r->kind], state->kind_count[r->kind] + 1);
 	WRITE_ONCE(state->count, state->count + 1);
