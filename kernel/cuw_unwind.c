@@ -264,14 +264,30 @@ efault:
 	return false;
 }
 
+static bool cuw_decode_cde_inline(const struct cuw_cde *c, struct cuw_rule *rule)
+{
+	u8 bits = c->in.rule_bits;
+
+	if ((bits & CUW_RULE_CFA_REG_MASK) > CUW_CFA_REG_FP ||
+	    (bits & BIT(7)) || c->in.reserved)
+		return false;
+	cuw_init_rule(rule, bits, c->flags);
+	rule->cfa = c->in.cfa;
+	if (bits & CUW_RULE_HAS_RA_OFF)
+		rule->ra = (s64)c->in.ra * 8;
+	if (rule->has_fp)
+		rule->fp = c->in.fp;
+	return true;
+}
+
 static enum cuw_rule_result cuw_table_rule_fast(const struct cuw_region *r, u64 ip,
 						struct cuw_rule *rule, bool *faulted)
 {
 	const struct cuw_table_hdr *h = &r->hdr;
 	const u8 __user *base = u64_to_user_ptr(r->user_addr);
-	u64 off = ip - r->start, chunk_start, cde_raw;
+	u64 off = ip - r->start, chunk_start, pair, cde_raw;
 	u32 shift = h->block_shift, block_size = 1U << shift;
-	u32 page = off >> shift, span0, span1;
+	u32 blk = off >> shift, span0, span1;
 	u32 target = off & (block_size - 1);
 	struct cuw_stream stream;
 	struct cuw_cde c;
@@ -285,26 +301,18 @@ static enum cuw_rule_result cuw_table_rule_fast(const struct cuw_region *r, u64 
 		*faulted = true;
 		return CUW_RULE_MISS;
 	}
-	if (page + 1 < h->nr_pages) {
-		u64 pair;
-
-		unsafe_get_user(pair, (const u64 __user *)(base + h->page_dir_off +
-							   page * sizeof(u32)), efault);
-		span0 = (u32)pair;
-		span1 = (u32)(pair >> 32);
-	} else {
-		unsafe_get_user(span0, (const u32 __user *)(base + h->page_dir_off +
-							    page * sizeof(u32)), efault);
-		span1 = h->chunk_stream_size;
-	}
+	unsafe_get_user(pair, (const u64 __user *)(base + h->block_dir_off +
+						   blk * sizeof(u32)), efault);
+	span0 = (u32)pair;
+	span1 = (u32)(pair >> 32);
 	if (span0 >= span1 || span1 > h->chunk_stream_size)
 		goto miss;
-	limit = min(block_size, h->code_end - (page << shift));
+	limit = min(block_size, h->code_end - (blk << shift));
 	ok = cuw_scan_page_user(base + h->chunk_stream_off + span0,
 				span1 - span0, limit, target, &cur, &len, &idx, faulted);
 	if (!ok)
 		goto miss;
-	chunk_start = ((u64)page << shift) + cur;
+	chunk_start = ((u64)blk << shift) + cur;
 	if (idx == CUW_CDE_STOP) {
 		user_read_access_end();
 		pagefault_enable();
@@ -321,20 +329,9 @@ static enum cuw_rule_result cuw_table_rule_fast(const struct cuw_region *r, u64 
 						      (u64)idx * sizeof(c)), efault);
 	memcpy(&c, &cde_raw, sizeof(c));
 	if (c.flags & CUW_CDE_F_INLINE) {
-		u8 bits = c.in.rule_bits;
-
 		user_read_access_end();
 		pagefault_enable();
-		if ((bits & CUW_RULE_CFA_REG_MASK) > CUW_CFA_REG_FP ||
-		    (bits & BIT(7)) || c.in.reserved)
-			return CUW_RULE_MISS;
-		cuw_init_rule(rule, bits, c.flags);
-		rule->cfa = c.in.cfa;
-		if (bits & CUW_RULE_HAS_RA_OFF)
-			rule->ra = c.in.ra;
-		if (rule->has_fp)
-			rule->fp = c.in.fp;
-		return CUW_RULE_FOUND;
+		return cuw_decode_cde_inline(&c, rule) ? CUW_RULE_FOUND : CUW_RULE_MISS;
 	}
 	if (c.fre_off >= h->fre_data_size)
 		goto miss;
@@ -372,9 +369,9 @@ static enum cuw_rule_result cuw_table_rule(const struct cuw_region *r, u64 ip,
 					   struct cuw_rule *rule)
 {
 	const struct cuw_table_hdr *h = &r->hdr;
-	u64 off = ip - r->start, chunk_start, cde_raw;
+	u64 off = ip - r->start, chunk_start, pair, cde_raw;
 	u32 shift = h->block_shift, block_size = 1U << shift;
-	u32 page = off >> shift, span0, span1;
+	u32 blk = off >> shift, span0, span1;
 	u32 target = off & (block_size - 1);
 	struct cuw_page_stream chunks;
 	struct cuw_stream stream;
@@ -384,30 +381,20 @@ static enum cuw_rule_result cuw_table_rule(const struct cuw_region *r, u64 ip,
 	bool faulted = false;
 	enum cuw_rule_result res;
 
-	if (off >= h->code_end || page >= h->nr_pages)
+	if (off >= h->code_end || blk >= h->nr_blocks)
 		return CUW_RULE_NO_RULE;
 	res = cuw_table_rule_fast(r, ip, rule, &faulted);
 	if (likely(!faulted))
 		return res;
-	if (page + 1 < h->nr_pages) {
-		u64 pair;
-
-		if (get_user(pair, (const u64 __user *)(unsigned long)(r->user_addr +
-								       h->page_dir_off +
-								       page * sizeof(u32))))
-			return CUW_RULE_MISS;
-		span0 = (u32)pair;
-		span1 = (u32)(pair >> 32);
-	} else {
-		if (get_user(span0, (const u32 __user *)(unsigned long)(r->user_addr +
-									h->page_dir_off +
-									page * sizeof(u32))))
-			return CUW_RULE_MISS;
-		span1 = h->chunk_stream_size;
-	}
+	if (get_user(pair, (const u64 __user *)(unsigned long)(r->user_addr +
+							       h->block_dir_off +
+							       blk * sizeof(u32))))
+		return CUW_RULE_MISS;
+	span0 = (u32)pair;
+	span1 = (u32)(pair >> 32);
 	if (span0 >= span1 || span1 > h->chunk_stream_size)
 		return CUW_RULE_MISS;
-	limit = min(block_size, h->code_end - (page << shift));
+	limit = min(block_size, h->code_end - (blk << shift));
 	chunks.user = u64_to_user_ptr(r->user_addr + h->chunk_stream_off + span0);
 	chunks.left = span1 - span0;
 	chunks.pos = 0;
@@ -427,7 +414,7 @@ static enum cuw_rule_result cuw_table_rule(const struct cuw_region *r, u64 ip,
 		if (cur >= limit)
 			return CUW_RULE_MISS;
 	}
-	chunk_start = ((u64)page << shift) + cur;
+	chunk_start = ((u64)blk << shift) + cur;
 	if (idx == CUW_CDE_STOP)
 		return CUW_RULE_STOP;
 	if (idx == CUW_CDE_NONE)
@@ -438,20 +425,8 @@ static enum cuw_rule_result cuw_table_rule(const struct cuw_region *r, u64 ip,
 								  (u64)idx * sizeof(c))))
 		return CUW_RULE_MISS;
 	memcpy(&c, &cde_raw, sizeof(c));
-	if (c.flags & CUW_CDE_F_INLINE) {
-		u8 bits = c.in.rule_bits;
-
-		if ((bits & CUW_RULE_CFA_REG_MASK) > CUW_CFA_REG_FP ||
-		    (bits & BIT(7)) || c.in.reserved)
-			return CUW_RULE_MISS;
-		cuw_init_rule(rule, bits, c.flags);
-		rule->cfa = c.in.cfa;
-		if (bits & CUW_RULE_HAS_RA_OFF)
-			rule->ra = c.in.ra;
-		if (rule->has_fp)
-			rule->fp = c.in.fp;
-		return CUW_RULE_FOUND;
-	}
+	if (c.flags & CUW_CDE_F_INLINE)
+		return cuw_decode_cde_inline(&c, rule) ? CUW_RULE_FOUND : CUW_RULE_MISS;
 	if (c.fre_off >= h->fre_data_size)
 		return CUW_RULE_MISS;
 	stream = (struct cuw_stream) {
@@ -523,17 +498,6 @@ static bool cuw_jit_start(const struct cuw_jit_region_desc *j, u64 off,
 	return *start <= off;
 }
 
-static void cuw_inline_rule(u32 slot, u64 pc, struct cuw_rule *rule)
-{
-	*rule = (struct cuw_rule) { .cfa = 8, .ra = -8 };
-	if (pc < (slot & CUW_JIT_INLINE_PROLOG_MASK))
-		return;
-	rule->use_fp = slot & CUW_JIT_INLINE_USE_FP;
-	rule->has_fp = slot & CUW_JIT_INLINE_HAS_FP;
-	rule->cfa = ((slot >> CUW_JIT_INLINE_CFA_SHIFT) & CUW_JIT_INLINE_CFA_MASK) * 8;
-	rule->fp = -8LL * ((slot >> CUW_JIT_INLINE_FP_SHIFT) & CUW_JIT_INLINE_FP_MASK);
-}
-
 static bool cuw_jit_rule(const struct cuw_jit_region_desc *j, u64 ip, struct cuw_rule *rule)
 {
 	struct cuw_jit_method_meta meta;
@@ -547,16 +511,8 @@ static bool cuw_jit_rule(const struct cuw_jit_region_desc *j, u64 ip, struct cuw
 	/* Read the index only after observing the published nibble. */
 	smp_rmb();
 	addr = j->meta_index_addr + bucket * sizeof(slot);
-	if (get_user(slot, (u32 __user *)(unsigned long)addr) || !slot)
-		return false;
-	if (slot & CUW_JIT_META_INLINE_BIT) {
-		if (off - start >= BIT_ULL(j->bucket_shift) ||
-		    (off >> j->bucket_shift) != bucket)
-			return false;
-		cuw_inline_rule(slot, off - start, rule);
-		return true;
-	}
-	if (slot >= j->meta_arena_size)
+	if (get_user(slot, (u32 __user *)(unsigned long)addr) || !slot ||
+	    slot >= j->meta_arena_size)
 		return false;
 	/* The slot publishes the native arena contents. */
 	smp_rmb();
@@ -579,9 +535,14 @@ static bool cuw_jit_rule(const struct cuw_jit_region_desc *j, u64 ip, struct cuw
 		memcpy(&meta, stream.buf, sizeof(meta));
 		stream.pos = sizeof(meta);
 	}
-	if (off - start >= meta.code_size || meta.code_size > j->code_size - start)
+	if (meta.reserved || off - start >= meta.code_size ||
+	    meta.code_size > j->code_size - start)
 		return false;
-	return cuw_fres(&stream, meta.nr_fres, meta.fre_type, meta.flags,
+	if (meta.cde.flags & CUW_CDE_F_INLINE)
+		return cuw_decode_cde_inline(&meta.cde, rule);
+	if (meta.cde.fre_off)
+		return false;
+	return cuw_fres(&stream, meta.cde.nr_fres, meta.cde.fre_type, meta.cde.flags,
 			off - start, rule);
 }
 

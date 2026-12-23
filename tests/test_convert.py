@@ -113,14 +113,14 @@ def page_chunks(stream, length):
 def decode(blob):
     magic, version, arch, bshift, limit, total, n, a, count, c, size, data, pages, directory = unpack(
         "<IHBB10I", blob)
-    assert (magic, version, arch) == (0x34575543, 7, 1)
+    assert (magic, version, arch) == (0x34575543, 8, 1)
     assert 8 <= bshift <= 12
     block = 1 << bshift
     assert pages == (limit + block - 1) // block and pages and n and count <= STOP
-    assert directory == 48 and a == directory + 4*pages
+    assert directory == 48 and a == directory + 4*(pages+1)
     assert c == ((a + n + 3) & ~3) and data == c + 8*count
     assert total == len(blob) == data + size
-    offsets = unpack(f"<{pages}I", blob, directory) + (n,)
+    offsets = unpack(f"<{pages+1}I", blob, directory)
     assert offsets[0] == 0 and offsets[-1] == n
     chunks = []
     refs = [0]*count
@@ -144,6 +144,7 @@ def decode(blob):
         offset, nr, kind, flags = unpack("<IHBB", blob, c + idx*8)
         if flags & INLINE:
             cfa, fp, ra, rule, reserved = unpack("<hhbBB", blob, c + idx*8)
+            ra *= 8
             assert not reserved and not rule & 0xf0 and (rule & 3) < 2
             assert bool(rule & 4) == (ra != -8) and (rule & 8 or fp == 0)
             rules[pc] = (rule & 3, cfa, ra, fp if rule & 8 else None, flags & ~INLINE)
@@ -167,7 +168,8 @@ def decode(blob):
             ra = args.pop(0) if rule & 4 else -8
             fp = args[0] if rule & 8 else None
             if nr == 1:
-                assert (not -32768 <= cfa <= 32767 or not -128 <= ra <= 127 or
+                assert (not -32768 <= cfa <= 32767 or (ra & 7) or
+                        not -1024 <= ra <= 1016 or
                         (fp is not None and not -32768 <= fp <= 32767))
             rules[pc+off] = (rule & 3, cfa, ra, fp, flags)
     return chunks, rules
@@ -265,11 +267,11 @@ def main():
         assert r[4096 + 15] == NONE and r[4096 + 16] == r[4096]
         # Raw signed offsets, signal flag and the first values that spill.
         for code, expected, inline in [
-                ("0e ff ff 01 86 80 20 90 10", (0, 32767, -128, -32768, 1), True),
+                ("0e ff ff 01 86 80 20 90 80 01", (0, 32767, -1024, -32768, 1), True),
                 ("0e 80 80 02", (0, 32768, -8, None, 1), False),
                 ("0e 80 80 04", (0, 65536, -8, None, 1), False),
                 ("86 81 20", (0, 8, -8, -32776, 1), False),
-                ("90 11", (0, 8, -136, None, 1), False)]:
+                ("90 81 01", (0, 8, -1032, None, 1), False)]:
             chunks, r = convert(elf(0, 2*PAGE, bytes.fromhex(code)))
             assert chunks == [(0, 0), (PAGE, 0)] and r[0] == r[PAGE] == expected
             blob = dst.read_bytes()

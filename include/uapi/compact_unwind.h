@@ -28,7 +28,7 @@ typedef int64_t  __s64;
 #define CUW_DEVICE_PATH         "/dev/compact_unwind"
 
 #define CUW_TABLE_MAGIC         0x34575543U /* "CUW4" */
-#define CUW_TABLE_VERSION       7U
+#define CUW_TABLE_VERSION       8U
 #define CUW_BLOCK_SHIFT_MIN     8U  /* 256 B */
 #define CUW_BLOCK_SHIFT_MAX     12U /* 4096 B */
 #define CUW_MAX_BLOCK_CHUNKS    512U
@@ -88,15 +88,16 @@ static inline __u8 cuw_make_rule(__u8 cfa_reg, __u8 has_ra, __u8 has_fp,
 
 /*
  * CUW4 binary table (48-byte header, all section offsets in bytes).
- *   __u32 page_dir[nr_pages] (4-byte aligned)
+ *   __u32 block_dir[nr_blocks + 1] (4-byte aligned)
  *   __u8 chunk_stream[chunk_stream_size] followed by alignment padding
  *   struct cuw_cde cdes[nr_cdes]
  *   __u8 fre_data[fre_data_size]
  *
- * Each page_dir[p] holds the byte offset into chunk_stream where
- * block p's self-contained nibble stream begins (starting at cur = 0).
- * Entries cover [cur, cur + len) in order, including gaps, up to the
- * block end or code_end. Advance cur by len after each entry.
+ * block_dir contains byte offsets into chunk_stream, from block_dir[0] = 0
+ * to block_dir[nr_blocks] = chunk_stream_size. Each self-contained block b
+ * (of size 1 << block_shift) uses [block_dir[b], block_dir[b + 1]), starting
+ * at cur = 0. Entries cover [cur, cur + len) in order, including gaps, up to
+ * the block end or code_end. Advance cur by len after each entry.
  *
  * Pack low nibble first (byte & 0xf, then byte >> 4). Within an entry,
  * n0 is the tag, n1..n7 follow in stream order. Fields use most
@@ -136,16 +137,17 @@ struct cuw_table_hdr {
 	__u32 cdes_off;
 	__u32 fre_data_size;
 	__u32 fre_data_off;
-	__u32 nr_pages; /* ((code_end - 1) >> block_shift) + 1 */
-	__u32 page_dir_off; /* byte offset of page_dir */
+	__u32 nr_blocks; /* ((code_end - 1) >> block_shift) + 1 */
+	__u32 block_dir_off; /* byte offset of block_dir[nr_blocks + 1] */
 };
 
 /*
  * Level 2: Deduplicated Chunk Descriptor Entry (8 bytes).
  * Byte 7 selects the layout. CUW_CDE_F_INLINE stores one rule at PC
- * offset zero with signed byte offsets (no scaling). rule_bits uses
- * the FRE layout with off_size zero. Unused fp and reserved are zero.
- * Tables with only inline rules or sentinels may have empty fre_data.
+ * offset zero: cfa and fp are signed byte offsets, ra is signed * 8
+ * (range -1024..+1016). rule_bits uses the FRE layout with off_size
+ * zero. Unused fp and reserved are zero. Shared by static tables and
+ * JIT method metadata.
  */
 struct cuw_cde {
 	union {
@@ -158,7 +160,7 @@ struct cuw_cde {
 		struct {
 			__s16 cfa;
 			__s16 fp;
-			__s8  ra;
+			__s8  ra; /* * 8 bytes */
 			__u8  rule_bits;
 			__u8  reserved;
 			__u8  flags;
@@ -175,54 +177,20 @@ struct cuw_cde {
  * CUW_JIT_UPDATING before changing published metadata and releases the
  * next generation afterwards. Without a counter, rules are never cached.
  *
- * meta_index[start_bucket] encoding (32-bit u32):
- *   If bit 31 (CUW_JIT_META_INLINE_BIT) == 1:
- *     Fast-path inline unwind rule (no extra memory dereference!):
- *       bit  [31]    : 1 (inline)
- *       bit  [30]    : use_fp (0 = SP-relative, 1 = FP-relative)
- *       bit  [29]    : has_fp (1 = restore saved FP from CFA + fp_off)
- *       bits [28:17] : cfa_off_words (12-bit unsigned, * 8 bytes => up to 32760B)
- *       bits [16:9]  : fp_off_neg_words (8-bit unsigned, fp_off = -(val * 8))
- *       bits [8:0]   : prolog_len (9-bit unsigned, bytes; if pc - start < prolog_len,
- *                      fallback to entry rule CFA = SP + 8)
- *   If bit 31 == 0 and value != 0:
- *     Byte offset (in 4-byte units or raw bytes, here raw byte offset) into
- *     meta_arena pointing to struct cuw_jit_method_meta.
- *   Value == 0:
- *     No metadata registered for this bucket.
+ * meta_index[start_bucket] holds the byte offset into meta_arena pointing
+ * to struct cuw_jit_method_meta, or 0 if no method is registered there.
  */
 #define CUW_JIT_UPDATING                (1ULL << 63)
-#define CUW_JIT_META_INLINE_BIT         (1U << 31)
-#define CUW_JIT_INLINE_USE_FP           (1U << 30)
-#define CUW_JIT_INLINE_HAS_FP           (1U << 29)
-#define CUW_JIT_INLINE_CFA_SHIFT        17U
-#define CUW_JIT_INLINE_CFA_MASK         0xFFFU
-#define CUW_JIT_INLINE_FP_SHIFT         9U
-#define CUW_JIT_INLINE_FP_MASK          0xFFU
-#define CUW_JIT_INLINE_PROLOG_MASK      0x1FFU
-
-static inline __u32 cuw_jit_make_inline(__u8 use_fp, __u8 has_fp,
-					__u16 cfa_off_words,
-					__u8 fp_off_neg_words,
-					__u16 prolog_len)
-{
-	return CUW_JIT_META_INLINE_BIT |
-	       (use_fp ? CUW_JIT_INLINE_USE_FP : 0U) |
-	       (has_fp ? CUW_JIT_INLINE_HAS_FP : 0U) |
-	       (((__u32)(cfa_off_words & CUW_JIT_INLINE_CFA_MASK)) << CUW_JIT_INLINE_CFA_SHIFT) |
-	       (((__u32)(fp_off_neg_words & CUW_JIT_INLINE_FP_MASK)) << CUW_JIT_INLINE_FP_SHIFT) |
-	       ((__u32)(prolog_len & CUW_JIT_INLINE_PROLOG_MASK));
-}
 
 /*
- * Out-of-line multi-FRE JIT method descriptor in meta_arena.
- * Immediately followed by nr_fres compact FREs encoded using fre_type.
+ * JIT method descriptor in meta_arena, sharing struct cuw_cde with static
+ * tables. If cde.flags & CUW_CDE_F_INLINE, no FRE bytes follow; otherwise
+ * cde.nr_fres compact FREs immediately follow (with cde.fre_off == 0).
  */
 struct cuw_jit_method_meta {
 	__u32 code_size;
-	__u16 nr_fres;
-	__u8  fre_type;  /* CUW_FRE_ADDR_U8 / U16 / U32 */
-	__u8  flags;     /* CUW_CDE_F_* */
+	__u32 reserved;
+	struct cuw_cde cde;
 };
 
 /*

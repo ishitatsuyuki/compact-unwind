@@ -153,7 +153,7 @@ static int can_inline(const struct cuw_row *r)
 {
 	return r->cfa >= INT16_MIN && r->cfa <= INT16_MAX &&
 	       (!r->has_fp || (r->fp >= INT16_MIN && r->fp <= INT16_MAX)) &&
-	       r->ra >= INT8_MIN && r->ra <= INT8_MAX;
+	       !(r->ra & 7) && r->ra >= -1024 && r->ra <= 1016;
 }
 
 /* Mining and final page splitting intern independently. IDs are
@@ -209,7 +209,7 @@ static uint32_t intern(struct builder *b, uint32_t hash, const uint8_t *p,
 static uint32_t intern_inline(struct builder *b, const struct cuw_row *r, uint8_t flags)
 {
 	struct cuw_cde cde = { .in = {
-		.cfa = r->cfa, .fp = r->has_fp ? r->fp : 0, .ra = r->ra,
+		.cfa = r->cfa, .fp = r->has_fp ? r->fp : 0, .ra = r->ra / 8,
 		.rule_bits = cuw_make_rule(r->reg, r->ra != -8, r->has_fp, 0, 0),
 		.flags = flags | CUW_CDE_F_INLINE,
 	} };
@@ -825,7 +825,7 @@ int cuw_finish(struct builder *b)
 	/* Each entry takes at most four bytes, including any block pad.
 	 * Allow one gap per span and one extra split per block boundary.
 	 */
-	size = sizeof(*h) + (uint64_t)pages * sizeof(*dir) +
+	size = sizeof(*h) + (uint64_t)(pages + 1) * sizeof(*dir) +
 	       (2ULL * b->count + 2ULL * pages) * 4 + b->unique * sizeof(*d) + b->used;
 	if (size > UINT32_MAX)
 		return -1;
@@ -835,7 +835,7 @@ int cuw_finish(struct builder *b)
 		return -1;
 	dir = (void *)(h + 1);
 	w = (struct writer){
-		.base = (void *)(dir + pages), .dir = dir, .shift = b->block_shift
+		.base = (void *)(dir + pages + 1), .dir = dir, .shift = b->block_shift
 	};
 	w.p = w.base;
 	if (rank_cdes(b))
@@ -862,7 +862,7 @@ int cuw_finish(struct builder *b)
 	}
 	if (w.high)
 		nibbles(&w, 0xf, 1);
-	uint32_t stream_size = w.p - w.base;
+	dir[pages] = w.p - w.base;
 	while ((w.p - w.base) % 4)
 		*w.p++ = 0;
 	d = (void *)w.p;
@@ -872,8 +872,8 @@ int cuw_finish(struct builder *b)
 	*h = (struct cuw_table_hdr){
 		.magic = CUW_TABLE_MAGIC, .version = CUW_TABLE_VERSION,
 		.arch = CUW_ARCH_X86_64, .block_shift = b->block_shift,
-		.chunk_stream_size = stream_size,
-		.code_end = end, .nr_pages = pages, .page_dir_off = sizeof(*h),
+		.chunk_stream_size = dir[pages],
+		.code_end = end, .nr_blocks = pages, .block_dir_off = sizeof(*h),
 		.chunk_stream_off = w.base - (uint8_t *)h, .nr_cdes = b->unique,
 		.cdes_off = (uint8_t *)d - (uint8_t *)h,
 		.fre_data_size = b->used,

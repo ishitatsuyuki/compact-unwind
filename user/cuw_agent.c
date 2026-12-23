@@ -371,7 +371,7 @@ static void make_cache_path(char *out, size_t cap, int pe, const struct elf_imag
 	uint64_t hash = 14695981039346656037ULL;
 	int bid_len;
 
-	pos = append_str(out, cap, pos, "/tmp/cuw-cache/v10-");
+	pos = append_str(out, cap, pos, "/tmp/cuw-cache/v11-");
 	if (!pe && elf) {
 		bid_len = elf_build_id(elf, bid, sizeof(bid));
 		if (bid_len > 0) {
@@ -455,7 +455,7 @@ static int register_table(struct module *m, uint8_t *data, size_t len, const cha
 	    h->arch != CUW_ARCH_X86_64 ||
 	    h->block_shift < CUW_BLOCK_SHIFT_MIN || h->block_shift > CUW_BLOCK_SHIFT_MAX ||
 	    h->total_size != len || !h->code_end ||
-	    h->nr_pages != ((h->code_end - 1) >> h->block_shift) + 1 ||
+	    h->nr_blocks != ((h->code_end - 1) >> h->block_shift) + 1 ||
 	    !h->chunk_stream_size || h->nr_cdes > CUW_CDE_STOP)
 		return -1;
 	req.code_size = h->code_end;

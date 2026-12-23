@@ -77,8 +77,8 @@ static int boundaries(void)
 		.h = { .magic = CUW_TABLE_MAGIC, .version = CUW_TABLE_VERSION,
 		       .arch = CUW_ARCH_X86_64, .block_shift = CUW_PAGE_SHIFT,
 		       .total_size = sizeof(table),
-		       .code_end = CUW_PAGE_SIZE + 96, .nr_pages = 2,
-		       .page_dir_off = offsetof(struct fixture, dir),
+		       .code_end = CUW_PAGE_SIZE + 96, .nr_blocks = 2,
+		       .block_dir_off = offsetof(struct fixture, dir),
 		       .chunk_stream_size = sizeof(table.stream),
 		       .chunk_stream_off = offsetof(struct fixture, stream),
 		       .nr_cdes = 4, .cdes_off = offsetof(struct fixture, cdes),
@@ -94,7 +94,7 @@ static int boundaries(void)
 			[SECOND] = 0xf0, 0x21, 0x3f, 0xfc, 0x0e, 0xf0, 0xff, 0xef,
 		},
 		.cdes = {
-			{ .in = { .cfa = 8, .ra = -8,
+			{ .in = { .cfa = 8, .ra = -1,
 				  .flags = CUW_CDE_F_SIGNAL_FRAME | CUW_CDE_F_INLINE } },
 			{ .fre_off = 3, .nr_fres = 2, .flags = CUW_CDE_F_SIGNAL_FRAME },
 			{ .fre_off = 9, .nr_fres = 1 },
@@ -122,9 +122,9 @@ static int boundaries(void)
 	table.h.chunk_stream_size = UINT32_MAX;
 	CHECK(ioctl(fd, CUW_IOC_REG_TABLE, &t) < 0 && errno == EINVAL);
 	table.h.chunk_stream_size = sizeof(table.stream);
-	table.h.nr_pages = 1;
+	table.h.nr_blocks = 1;
 	CHECK(ioctl(fd, CUW_IOC_REG_TABLE, &t) < 0 && errno == EINVAL);
-	table.h.nr_pages = 2;
+	table.h.nr_blocks = 2;
 	table.h.code_end = t.code_size + 1;
 	CHECK(ioctl(fd, CUW_IOC_REG_TABLE, &t) < 0 && errno == EINVAL);
 	table.h.code_end = CUW_PAGE_SIZE + 96;
@@ -239,8 +239,8 @@ static int table_tiers(int buffered)
 		.h = { .magic = CUW_TABLE_MAGIC, .version = CUW_TABLE_VERSION,
 		       .arch = CUW_ARCH_X86_64, .block_shift = CUW_PAGE_SHIFT,
 		       .total_size = sizeof(table),
-		       .code_end = pc - BASE + 2450, .nr_pages = 1,
-		       .page_dir_off = offsetof(struct fixture, dir),
+		       .code_end = pc - BASE + 2450, .nr_blocks = 1,
+		       .block_dir_off = offsetof(struct fixture, dir),
 		       .chunk_stream_size = stream_size,
 		       .chunk_stream_off = offsetof(struct fixture, stream),
 		       .nr_cdes = LAST + 1, .cdes_off = offsetof(struct fixture, cdes),
@@ -257,12 +257,12 @@ static int table_tiers(int buffered)
 	for (int i = 0; i <= LAST; i++)
 		c[i].flags = CUW_CDE_F_INLINE;
 	c[0].in.cfa = 8;
-	c[0].in.ra = -8;
+	c[0].in.ra = -1;
 	c[16].in.cfa = 24;
-	c[16].in.ra = -16;
+	c[16].in.ra = -2;
 	c[16].in.rule_bits = CUW_RULE_HAS_RA_OFF;
 	c[LAST].in.cfa = -8;
-	c[LAST].in.ra = -8;
+	c[LAST].in.ra = -1;
 	c[LAST].in.fp = -16;
 	c[LAST].in.rule_bits = CUW_CFA_REG_FP | CUW_RULE_HAS_FP_OFF;
 	table.h.magic = 0x33575543;
@@ -278,16 +278,10 @@ static int table_tiers(int buffered)
 	table.h.block_shift = CUW_PAGE_SHIFT;
 	CHECK(!ioctl(fd, CUW_IOC_REG_TABLE, &t));
 	for (unsigned int i = 0; i < ARRAY_SIZE(cuts); i++) {
-		struct cuw_table_hdr saved_hdr = table.h;
-
-		table.h.chunk_stream_size = prefix + cuts[i].bytes;
-		CHECK(!ioctl(fd, CUW_IOC_UNREG_TABLE, &(struct cuw_unreg_req){ .id = t.id }));
-		CHECK(!ioctl(fd, CUW_IOC_REG_TABLE, &t));
+		table.dir[1] = prefix + cuts[i].bytes;
 		CHECK(!expect(pc + cuts[i].pc, 0, 0));
-		table.h = saved_hdr;
 	}
-	CHECK(!ioctl(fd, CUW_IOC_UNREG_TABLE, &(struct cuw_unreg_req){ .id = t.id }));
-	CHECK(!ioctl(fd, CUW_IOC_REG_TABLE, &t));
+	table.dir[1] = stream_size;
 	c[0].in.rule_bits = 2;
 	CHECK(!expect(pc, 0, 0));
 	c[0].in.rule_bits = 0x80;

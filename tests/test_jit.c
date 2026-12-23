@@ -60,38 +60,46 @@ int main(void)
 	map = (void *)r.desc.nibble_map_addr;
 	index = (void *)r.desc.meta_index_addr;
 	CHECK(!cuw_hotspot(&r, 0x1000, 32, 8, 5));
-	CHECK(map[0] == 1 && index[0] == cuw_jit_make_inline(0, 1, 8, 2, 5));
+	CHECK(map[0] == 1 && index[0] == 8);
+	m = (void *)(r.desc.meta_arena_addr + index[0]);
+	CHECK(m->code_size == 32 && m->cde.nr_fres == 2 && !m->cde.fre_type);
 	CHECK(cuw_hotspot(&r, 0x1002, 16, 8, 5) < 0);
 	CHECK(cuw_hotspot(&r, 0x103e, 16, 8, 5) < 0);
 	CHECK(cuw_hotspot(&r, 0x1ff0, 64, 8, 5) < 0);
 	CHECK(!cuw_ryujit(&r, 0x1024, 64, info, sizeof(info)));
-	CHECK(map[0] == 0x31 && index[1] == 8);
+	CHECK(map[0] == 0x31 && index[1] > 8);
 	m = (void *)(r.desc.meta_arena_addr + index[1]);
-	CHECK(m->code_size == 64 && m->nr_fres == 3 && !m->fre_type);
+	CHECK(m->code_size == 64 && m->cde.nr_fres == 3 && !m->cde.fre_type);
 	fre = (void *)(m + 1);
 	CHECK(equal(fre, "\0\0\1\1\10\2\xfe\5\10\6\xfe", 11));
 	CHECK(*(uint64_t *)r.desc.meta_arena_addr == 2);
 	CHECK(!cuw_forget(&r, 0x1000) && map[0] == 0x30 && !index[0]);
 	CHECK(*(uint64_t *)r.desc.meta_arena_addr == 3);
 	CHECK(cuw_forget(&r, 0x1022) < 0);
-	CHECK(!cuw_ryujit(&r, 0x1024, 64, info, sizeof(info)));
-	CHECK(index[1] == 8 && *(uint64_t *)r.desc.meta_arena_addr == 3);
-	CHECK(!cuw_hotspot(&r, 0x1024, 64, 10, 5));
-	CHECK(index[1] != 8 && *(uint64_t *)r.desc.meta_arena_addr == 4);
+	{
+		uint32_t saved_idx = index[1];
+
+		CHECK(!cuw_ryujit(&r, 0x1024, 64, info, sizeof(info)));
+		CHECK(index[1] == saved_idx && *(uint64_t *)r.desc.meta_arena_addr == 3);
+		CHECK(!cuw_hotspot(&r, 0x1024, 64, 10, 5));
+		CHECK(index[1] != saved_idx && *(uint64_t *)r.desc.meta_arena_addr == 4);
+	}
 	CHECK(!cuw_prologue(&r, 0x1080, 64, code, sizeof(code), 0));
 	CHECK(equal((void *)(r.desc.meta_arena_addr + index[4] + sizeof(*m)), fre, 11));
 	/* Pushes after mov rbp,rsp must not change CFA = RBP + 16. */
 	CHECK(!cuw_prologue(&r, 0x10c0, 64, v8, sizeof(v8), 0));
 	m = (void *)(r.desc.meta_arena_addr + index[6]);
-	CHECK(m->nr_fres == 3 && equal(m + 1, "\0\0\1\1\10\2\xfe\4\11\2\xfe", 11));
+	CHECK(m->cde.nr_fres == 3 && equal(m + 1, "\0\0\1\1\10\2\xfe\4\11\2\xfe", 11));
 	/* At offset 29, the first encodable PC after the spill is +5. */
 	CHECK(cuw_prologue(&r, 0x111d, 64, lua, sizeof(lua) - 1, 0) < 0);
 	CHECK(!cuw_prologue(&r, 0x111d, 64, lua, sizeof(lua), 0));
 	m = (void *)(r.desc.meta_arena_addr + index[9]);
-	CHECK(m->code_size == 59 && m->nr_fres == 1 && equal(m + 1, "\0\10\16\xfe", 4));
+	CHECK(m->code_size == 59 && (m->cde.flags & CUW_CDE_F_INLINE) &&
+	      m->cde.in.cfa == 112 && m->cde.in.fp == -16);
 	CHECK(!cuw_prologue(&r, 0x1160, 64, lua + 4, sizeof(lua) - 4, 0));
 	m = (void *)(r.desc.meta_arena_addr + index[11]);
-	CHECK(m->code_size == 64 && m->nr_fres == 1 && equal(m + 1, "\0\10\14\xfe", 4));
+	CHECK(m->code_size == 64 && (m->cde.flags & CUW_CDE_F_INLINE) &&
+	      m->cde.in.cfa == 96 && m->cde.in.fp == -16);
 	CHECK(!cuw_region_close(&r));
 	jit_symbols(perf, sizeof(perf) - 1, found, &n);
 	jit_symbols(dump, sizeof(dump) - 1, found, &n);

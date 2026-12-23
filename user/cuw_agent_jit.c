@@ -185,29 +185,35 @@ int cuw_publish(struct cuw_region *r, uint64_t start, uint32_t size,
 	if (nibble < 0)
 		return nibble;
 	last = rows + count - 1;
-	/* Inline has no code_size. Use it only for a full bucket so that
-	 * gaps after short methods can be checked with out-of-line metadata.
-	 */
-	if (!(start & 31) && size == 32 && count <= 2 &&
-	    (count == 1 || (!rows->reg && rows->cfa == 8 && rows->ra == -8 && !rows->has_fp)) &&
-	    last->ra == -8 && last->cfa >= 0 && last->cfa <= 32760 &&
-	    !(last->cfa % 8) && last->fp >= -2040 && last->fp <= 0 && !(last->fp % 8)) {
-		value = cuw_jit_make_inline(last->reg, last->has_fp, last->cfa / 8,
-					    -last->fp / 8, last->pc);
-	} else {
+	{
 		struct cuw_jit_method_meta *m;
 		uint8_t type = last->pc > UINT16_MAX ? CUW_FRE_ADDR_U32 :
 			       last->pc > UINT8_MAX ? CUW_FRE_ADDR_U16 : CUW_FRE_ADDR_U8;
-		unsigned int n;
+		int inline_ok = count == 1 &&
+				rows->cfa >= INT16_MIN && rows->cfa <= INT16_MAX &&
+				(!rows->has_fp || (rows->fp >= INT16_MIN && rows->fp <= INT16_MAX)) &&
+				!(rows->ra & 7) && rows->ra >= -1024 && rows->ra <= 1016;
+		unsigned int n = 0;
 
-		if (!fits(d->meta_arena_size, r->used, sizeof(*m) + count * 17))
+		if (!fits(d->meta_arena_size, r->used,
+			  sizeof(*m) + (inline_ok ? 0 : count * 17)))
 			return -ENOSPC;
 		value = r->used;
 		m = (void *)(d->meta_arena_addr + value);
-		*m = (struct cuw_jit_method_meta){ size, count, type, 0 };
-		n = cuw_encode((void *)(m + 1), rows, count, type);
-		if (*index && !(*index & CUW_JIT_META_INLINE_BIT) &&
-		    equal((void *)(d->meta_arena_addr + *index), m, sizeof(*m) + n))
+		*m = (struct cuw_jit_method_meta){ .code_size = size };
+		if (inline_ok) {
+			m->cde.in.cfa = rows->cfa;
+			m->cde.in.fp = rows->has_fp ? rows->fp : 0;
+			m->cde.in.ra = rows->ra / 8;
+			m->cde.in.rule_bits = cuw_make_rule(rows->reg, rows->ra != -8,
+							    rows->has_fp, 0, 0);
+			m->cde.in.flags = CUW_CDE_F_INLINE;
+		} else {
+			m->cde.nr_fres = count;
+			m->cde.fre_type = type;
+			n = cuw_encode((void *)(m + 1), rows, count, type);
+		}
+		if (*index && equal((void *)(d->meta_arena_addr + *index), m, sizeof(*m) + n))
 			return 0;
 		r->used += (sizeof(*m) + n + 3) & ~3U;
 	}

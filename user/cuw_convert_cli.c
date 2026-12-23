@@ -38,10 +38,10 @@ int main(int argc, char **argv)
 		perror(argv[2]);
 		return 1;
 	}
-	printf("%s=%zu CUW4=%u %s=%u skipped=%u nr_pages=%u stream_bytes=%u ",
+	printf("%s=%zu CUW4=%u %s=%u skipped=%u nr_blocks=%u stream_bytes=%u ",
 	       pe ? ".pdata+.xdata" : ".eh_frame", c.source_bytes,
 	       c.table->total_size, pe ? "functions" : "FDEs", c.functions,
-	       c.skipped, c.table->nr_pages, c.table->chunk_stream_size);
+	       c.skipped, c.table->nr_blocks, c.table->chunk_stream_size);
 	printf("entries=%u bits/entry=%.2f unique_CDEs=%u dedup=%.2fx image_base=%#llx\n",
 	       c.entries, 8.0 * c.table->chunk_stream_size / c.entries, c.table->nr_cdes,
 	       c.table->nr_cdes ? (double)c.chunks / c.table->nr_cdes : 0.0,
