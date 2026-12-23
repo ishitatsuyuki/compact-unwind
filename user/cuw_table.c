@@ -661,13 +661,8 @@ static void emit(struct writer *w, uint32_t start, uint32_t end, uint16_t idx)
 	uint32_t bsz = 1U << w->shift, len = end - start, v = len - 1;
 
 	w->entries++;
-	if (!(start & (bsz - 1))) {
-		if (len == bsz) {
-			w->dir[start >> w->shift] = CUW_PAGE_UNIFORM | idx;
-			return;
-		}
+	if (!(start & (bsz - 1)))
 		w->dir[start >> w->shift] = w->p - w->base;
-	}
 	if (idx == CUW_CDE_NONE && len <= 16) {
 		nibbles(w, 0xc0 | v, 2);
 	} else {

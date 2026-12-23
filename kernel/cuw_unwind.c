@@ -289,18 +289,14 @@ static enum cuw_rule_result cuw_table_rule_fast(const struct cuw_region *r, u64 
 	}
 	unsafe_get_user(dir_entry, (const u32 __user *)(base + h->page_dir_off +
 							page * sizeof(u32)), efault);
-	if (dir_entry & CUW_PAGE_UNIFORM) {
-		idx = dir_entry & 0xffff;
-	} else {
-		if (dir_entry >= h->chunk_stream_size)
-			goto miss;
-		limit = min(block_size, h->code_end - (page << shift));
-		ok = cuw_scan_page_user(base + h->chunk_stream_off + dir_entry,
-					h->chunk_stream_size - dir_entry,
-					limit, target, &cur, &len, &idx, faulted);
-		if (!ok)
-			goto miss;
-	}
+	if (dir_entry >= h->chunk_stream_size)
+		goto miss;
+	limit = min(block_size, h->code_end - (page << shift));
+	ok = cuw_scan_page_user(base + h->chunk_stream_off + dir_entry,
+				h->chunk_stream_size - dir_entry,
+				limit, target, &cur, &len, &idx, faulted);
+	if (!ok)
+		goto miss;
 	chunk_start = ((u64)page << shift) + cur;
 	if (idx == CUW_CDE_STOP) {
 		user_read_access_end();
@@ -390,18 +386,16 @@ static enum cuw_rule_result cuw_table_rule(const struct cuw_region *r, u64 ip,
 								    h->page_dir_off +
 								    page * sizeof(u32))))
 		return CUW_RULE_MISS;
-	if (dir_entry & CUW_PAGE_UNIFORM) {
-		idx = dir_entry & 0xffff;
-	} else {
+	if (dir_entry >= h->chunk_stream_size)
+		return CUW_RULE_MISS;
+	limit = min(block_size, h->code_end - (page << shift));
+	chunks.user = u64_to_user_ptr(r->user_addr + h->chunk_stream_off + dir_entry);
+	chunks.left = h->chunk_stream_size - dir_entry;
+	chunks.pos = 0;
+	chunks.nibbles = 0;
+	{
 		u32 steps = 0;
 
-		if (dir_entry >= h->chunk_stream_size)
-			return CUW_RULE_MISS;
-		limit = min(block_size, h->code_end - (page << shift));
-		chunks.user = u64_to_user_ptr(r->user_addr + h->chunk_stream_off + dir_entry);
-		chunks.left = h->chunk_stream_size - dir_entry;
-		chunks.pos = 0;
-		chunks.nibbles = 0;
 		while (cur < limit) {
 			if (unlikely(steps++ >= CUW_MAX_BLOCK_CHUNKS))
 				return CUW_RULE_MISS;

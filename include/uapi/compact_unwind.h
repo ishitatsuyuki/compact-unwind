@@ -28,7 +28,7 @@ typedef int64_t  __s64;
 #define CUW_DEVICE_PATH         "/dev/compact_unwind"
 
 #define CUW_TABLE_MAGIC         0x34575543U /* "CUW4" */
-#define CUW_TABLE_VERSION       6U
+#define CUW_TABLE_VERSION       7U
 #define CUW_BLOCK_SHIFT_MIN     8U  /* 256 B */
 #define CUW_BLOCK_SHIFT_MAX     12U /* 4096 B */
 #define CUW_PAGE_SHIFT          12U
@@ -39,7 +39,6 @@ typedef int64_t  __s64;
 
 #define CUW_CDE_STOP            0xFFFEU /* outermost frame, no FP fallback */
 #define CUW_CDE_NONE            0xFFFFU /* gap, allow FP fallback */
-#define CUW_PAGE_UNIFORM        (1U << 31) /* page_dir[p] holds cde_idx directly */
 
 /* CDE fre_type: width of per-FRE address offset relative to chunk start */
 #define CUW_FRE_ADDR_U8         0U
@@ -92,12 +91,10 @@ static inline __u8 cuw_make_rule(__u8 cfa_reg, __u8 has_ra, __u8 has_fp,
  *   struct cuw_cde cdes[nr_cdes]
  *   __u8 fre_data[fre_data_size]
  *
- * Each page_dir[p] either has CUW_PAGE_UNIFORM set (bits [15:0] hold
- * the CDE index covering the entire 4 KiB page directly, with no bytes
- * in chunk_stream) or holds the byte offset into chunk_stream where
- * page p's self-contained nibble stream begins (starting at cur = 0).
+ * Each page_dir[p] holds the byte offset into chunk_stream where
+ * block p's self-contained nibble stream begins (starting at cur = 0).
  * Entries cover [cur, cur + len) in order, including gaps, up to the
- * page end or code_end. Advance cur by len after each entry.
+ * block end or code_end. Advance cur by len after each entry.
  *
  * Pack low nibble first (byte & 0xf, then byte >> 4). Within an entry,
  * n0 is the tag, n1..n7 follow in stream order. Fields use most

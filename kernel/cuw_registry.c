@@ -432,7 +432,7 @@ static int cuw_validate_hdr(const struct cuw_table_hdr *h, u32 size)
 	    h->block_shift < CUW_BLOCK_SHIFT_MIN || h->block_shift > CUW_BLOCK_SHIFT_MAX ||
 	    h->total_size != size || !h->code_end ||
 	    h->nr_pages != ((h->code_end - 1) >> h->block_shift) + 1 ||
-	    h->chunk_stream_size >= CUW_PAGE_UNIFORM || h->nr_cdes > CUW_CDE_STOP ||
+	    !h->chunk_stream_size || h->nr_cdes > CUW_CDE_STOP ||
 	    h->page_dir_off < sizeof(*h) || !IS_ALIGNED(h->page_dir_off, sizeof(u32)) ||
 	    h->page_dir_off + (u64)h->nr_pages * sizeof(u32) > h->chunk_stream_off ||
 	    h->chunk_stream_off + (u64)h->chunk_stream_size > h->cdes_off ||

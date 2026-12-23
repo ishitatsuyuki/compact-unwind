@@ -288,12 +288,6 @@ static int table_tiers(int buffered)
 	}
 	CHECK(!ioctl(fd, CUW_IOC_UNREG_TABLE, &(struct cuw_unreg_req){ .id = t.id }));
 	CHECK(!ioctl(fd, CUW_IOC_REG_TABLE, &t));
-	/* Also exercise CUW_PAGE_UNIFORM direct page_dir lookup. */
-	table.dir[0] = CUW_PAGE_UNIFORM | 0;
-	CHECK(!expect(pc, stack[0], CUW_USED_TABLE));
-	table.dir[0] = 0;
-	CHECK(!ioctl(fd, CUW_IOC_UNREG_TABLE, &(struct cuw_unreg_req){ .id = t.id }));
-	CHECK(!ioctl(fd, CUW_IOC_REG_TABLE, &t));
 	c[0].in.rule_bits = 2;
 	CHECK(!expect(pc, 0, 0));
 	c[0].in.rule_bits = 0x80;
